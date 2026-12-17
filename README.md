@@ -62,6 +62,8 @@ All numbers below were measured directly on real production Antigravity transcri
 | **Average Context Window / Step** | `205,746 tok` | `49,588 tok` | **4.15x leaner (-75.9%)** |
 | **Hard-Cap Payload Savings Alone** | `46.8M chars` raw reads | `12.05M chars` shed directly | **`read_file` -23.3%, `read_board` -251k, `run_cmd` -892k** |
 
+> **Community Real-World Telemetry (Windows Antigravity GUI App — [@Hunther4](https://github.com/zackruce/antigravity-token-guard/issues/4)):** Across 14 days of daily usage (2,497 steps, `v1.3.1` → `v1.3.3`), `AvgCtx` dropped from `64k–261k` (14d avg `144.7k`) to **`56.2k–67.9k`**, uncached burn fell from `~21k–25k` to **`8.5k–11.3k`/step**, and `>=160k` steps dropped from `33.6%` to **`0.0%`**. A 54-session replay (`atg test`, 3,719 steps) measured **`2.87x` total / `3.08x` uncached** — so typical day-to-day GUI App usage usually lands around **~2.5x–3x** (climbing toward `4x+` on heavier/longer sessions).
+
 ### 2. Per-Task Discovery & Output Compression
 
 | Task | Raw Unbounded Read | With Token Guard | Reduction | Measured Latency |
