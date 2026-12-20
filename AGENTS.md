@@ -27,7 +27,7 @@ Prefer routing operations through the unified CLI:
 - `python bin/atg.py compact [--dry-run] [--status [--json]] [--timeout 300] [--cooldown-hours 24] [--prune-backups-days 7]` - Silent locked background compaction for Antigravity CLI threads (`antigravity-cli`) via `agy conversations compact` with per-conversation cooldowns and backup telemetry (GUI App chats use `/compact` on the UI tip).
 - `python bin/atg.py serena [--trust "<glob>"] [--dry-run] [--check]` - Configure or drift-check `~/.serena/serena_config.yml` for REPL-only mode.
 - `python bin/atg.py statusline [--compact]` - Live CLI statusline formatter (supports native nested JSON, flat shorthand keys, and optional `idle_seconds` cache TTL cues).
-- `python bin/atg.py version` - Print current semver (`v1.3.3`).
+- `python bin/atg.py version` - Print current semver (`v1.3.4`).
 
 ## Component Map
 
@@ -42,7 +42,7 @@ Prefer routing operations through the unified CLI:
 | `bin/statusline.py` | Live CLI statusline formatter (`ctx`, `cache%`, `/compact` nudges, cache TTL/cold cues, `quota%`). |
 | `bin/configure_serena.py` | Portable indentation-aware Serena MCP configurator (`repl_only_mode: true`, headless dashboard off). |
 | `bin/test_level2_suite.py` | Self-contained synthetic + live verification suite (75 checks, resolves scripts from `__file__`). |
-| `CHANGELOG.md` / `SECURITY.md` | Full Keep-a-Changelog release history (`v1.0.0` -> `v1.3.3`) and local-only security policy. |
+| `CHANGELOG.md` / `SECURITY.md` | Full Keep-a-Changelog release history (`v1.0.0` -> `v1.3.4`) and local-only security policy. |
 | `.github/workflows/ci.yml` | Cross-platform GitHub Actions CI matrix (Ubuntu, macOS, Windows x Python 3.10/3.12). |
 | `config/hooks.json` | Portable hook registration for `PreInvocation` and `PreToolUse`. |
 | `GEMINI.md` | Compact global Antigravity system ruleset. |

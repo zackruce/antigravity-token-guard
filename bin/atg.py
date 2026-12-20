@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 
-ATG_VERSION = "1.3.3"
+ATG_VERSION = "1.3.4"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:

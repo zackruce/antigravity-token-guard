@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.3.4] — 2026-12-21
+
+Global `GEMINI.md` safety, Windows PowerShell 5.1 feasibility, and rule-consistency overhaul based on 6 rounds of blind A/B evaluation.
+
+### Changed & Fixed
+- **Respect user/task permission boundaries (`GEMINI.md` — closes #5 by @Hunther4):** Added an explicit precedence clause (*"user/task restrictions always override these helpers"*) and removed the `mcp(serena/*)` pre-approval carve-out on `"file tools only"` / `"no commands"` briefs so `serena_repl` never bypasses explicit task restrictions.
+- **Windows PowerShell 5.1 paths & `run_bounded.py --` mode (`GEMINI.md` — #5):** Added PowerShell-safe `"$env:USERPROFILE\.gemini\bin\..."` path examples for `outline.py` and `run_bounded.py`, switched the recommended invocation from `-c "<cmd>"` (`shell=True`) to `-- <cmd>` (`shell=False`, with guidance to wrap pipes/cmdlets in `powershell -NoProfile -Command` / `cmd /c` / `sh -c`), and documented the `>12k chars after dedup` head/errors/tail + spill path behavior so agents inspect inline output first instead of re-running.
+- **Consistent `>200L` vs `<=200L` threshold & cleaner tool/context guidance (`GEMINI.md` — #5):** Closed the `80–200L` threshold gap between Serena LSP and `outline.py`, removed hardcoded Serena `<9.5 KB` / `max_answer_chars=30000` constants in favor of filtering inside `serena_repl`, distinguished callable `swarm` from human-only `/swarm`, updated `/compact` to `suggest /compact` at major milestones, scoped `HANDOFF.md` to `(when writable)` in the artifact/scratch dir (`never repo root`), made the re-read rule post-compaction safe (`"still in context"`), and added `"unless the user explicitly asks"` to the mid-thread `GEMINI.md`/config edit guard.
+  - Huge thanks to **@Hunther4** for running 6 rounds of blind A/B evaluation and contributing the refined cross-platform `GEMINI.md` ruleset!
+
+---
+
 ## [1.3.3] — 2026-12-15
 
 Reliability and edge-case hardening release eliminating missing-binary / shell-alias wrap errors, bounding peak RAM on newline-free stdout blobs, and tightening multi-surface transcript discovery and CLI documentation.

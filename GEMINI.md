@@ -1,20 +1,9 @@
-# Global Token-Preservation Rules (App, IDE, CLI `agy`, ACP)
+# Global Token-Preservation Rules
 
-Apply without losing accuracy, code precision, or Vision fidelity:
+Apply without losing accuracy, precision, or Vision fidelity; user/task restrictions always override these helpers:
 
-1. **Serena LSP (`serena_repl`) first on code (`.rs`, `.ts`, `.tsx`, `.js`, `.py`, `.go`):**
-   - Run `initial_instructions` once (`activate_project` only if unactivated), then batch `s` facade queries (`s.lsp.get_symbols_overview`, `find_symbol`, `find_referencing_symbols`, `s.edit.replace_symbol_body`) in 1 turn instead of 300-800L reads; return objects/lists directly.
-   - Filter in Python (`<9.5 KB`); pass `max_answer_chars=30000` only for a needed verbatim body `>9.5 KB`.
-   - On `"file tools only"` / `"no commands"` briefs, `mcp(serena/*)` is pre-approved: use read-only `s.lsp.*` while obeying no shell commands and edit scope.
-   - Skip Serena for non-code, Vision, or `<80L` slices.
-2. **Outline `[start-end]` before reads:**
-   - For non-LSP files `>200L` or large JSON/YAML/TOML/diffs/logs/md, run `python ~/.gemini/bin/outline.py "<file>" [--filter <term>]` (`%USERPROFILE%\.gemini\bin\outline.py` on cmd), then read only `[start-end]`. Never re-read unchanged lines.
-3. **Batch & bound commands:**
-   - Parallelize independent checks/reads in 1 turn.
-   - Run noisy builds/tests/greps (`cargo`, `pytest`, `npm test`, `rg`) with quiet flags or `python ~/.gemini/bin/run_bounded.py -c "<cmd>"` (spills logs to `agy_cmd_logs/`, keeping head/tail/errors/exit).
-4. **Subagents & swarm:**
-   - Never start `/swarm` unless requested. Use `research` subagents for broad discovery with `path:start-end` outputs only.
-5. **Context, cache & Vision:**
-   - Avoid large code echoes; `/compact` or 30L `HANDOFF.md` at milestones or ~100k-160k tokens.
-   - Never edit `~/.gemini/GEMINI.md` or `~/.gemini/config/*` mid-thread on large chats (breaks prompt cache).
-   - Keep Vision, images, screenshots, and PDFs full-resolution and unmodified.
+1. **Serena LSP (`serena_repl`):** For `.rs/.ts/.tsx/.js/.py/.go` files >200L or cross-file lookups. Call `initial_instructions` once (`activate_project` only if unactivated); batch `s.lsp.*` / `s.edit.replace_symbol_body` in 1 turn; filter large output inside `serena_repl` before returning. Skip for non-code, Vision, or single-file reads/slices <=200L.
+2. **Outline before reading:** For >200L files not handled by Serena (supported code, JSON/YAML/TOML/diffs/logs/md), run `python ~/.gemini/bin/outline.py "<file>" [--filter <term>]` (PowerShell: `"$env:USERPROFILE\.gemini\bin\outline.py"`), then read only `[start-end]` (use targeted reads for unsupported formats). Don't re-read unchanged lines still in context.
+3. **Batch & bound commands:** Parallelize independent checks/reads in 1 turn. For noisy commands (`cargo`, `pytest`, `npm test`, `rg`), use quiet flags or `python ~/.gemini/bin/run_bounded.py -- <cmd>` (PowerShell: `"$env:USERPROFILE\.gemini\bin\run_bounded.py"`; no shell: wrap pipes/cmdlets in `powershell -NoProfile -Command` / `cmd /c` / `sh -c`). If >12k chars after dedup, it prints head/errors/tail + a spill path: use inline output first, then targeted ranges or `outline.py`—don't re-run.
+4. **Subagents & swarm:** Never call `swarm` or suggest `/swarm` unless the user explicitly requested it. Use `research` subagents for broad discovery returning brief findings (`path:start-end` where applicable).
+5. **Context, cache & Vision:** Avoid large code echoes. At major milestones, suggest `/compact` or (when writable) write <=30L `HANDOFF.md` in the artifact/scratch dir (never repo root). Don't edit `~/.gemini/GEMINI.md` or `~/.gemini/config/*` mid-thread on large chats unless the user explicitly asks (breaks prompt cache). Keep Vision, images, screenshots, and PDFs full-resolution and unmodified.
