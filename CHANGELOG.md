@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.4.0] — 2026-12-21
+
+Major v1.4.0 feature release adding in-hook Inline Auto-Outline, context-adaptive read caps, spin-loop detection, `--error-context` source snippets, `--git-diff` symbol mapping, zero-LLM-token session handoffs, static prefix & MCP profile auditing, prompt-cache TTL desktop alerts, and cost-weighted burn telemetry.
+
+### Added
+- **Inline Auto-Outline (`bin/token_guard.py`):** When an unbounded `read_file`/`view_file` targets a large supported file (`>=350` lines) at `>=25k` context, `PreToolUse` denies once and embeds a compact in-process `[Lstart-Lend]` symbol map directly in the reason so the agent jumps straight to the target lines without an extra shell round-trip (retrying unbounded still succeeds, capped to `1..200`). Configurable via `ATG_INLINE_OUTLINE`, `ATG_INLINE_OUTLINE_MIN_LINES`, `ATG_INLINE_OUTLINE_MIN_CTX`, and `ATG_INLINE_OUTLINE_MAX_ITEMS`.
+- **Context-Adaptive Read Caps (`bin/token_guard.py`):** Automatically tightens read caps as conversation context grows (`150L` unbounded / `180L` bounded / `12 KB` at `>=120k` ctx; `100L` / `120L` / `10 KB` at `>=180k` ctx). Opt out with `ATG_ADAPTIVE_CAPS=0`.
+- **Command Spin-Loop Breaker (`bin/token_guard.py`):** Detects when an identical `run_command` repeats `3x` (`ATG_SPIN_LOOP_LIMIT`) with no file edits in between, denying once with recovery guidance while allowing an explicit retry.
+- **Error Source Snippets (`bin/run_bounded.py`):** New `--error-context N` flag embeds `+-N` lines of source context around failing stack frames/diagnostics on non-zero exits (covering both spilled logs and deduped-back-under-budget outputs).
+- **Git-Diff Symbol Mapping (`bin/outline.py`):** New `--git-diff` (with `--cwd` and `--json`) maps modified git hunks directly to their enclosing functions/classes/symbols.
+- **Zero-LLM-Token Session Handoff (`bin/handoff.py` / `atg handoff`):** Generates a crisp `<=30`-line `HANDOFF.md` directly from local transcript tail, active read-cache file anchors, git delta, and recent failed spill logs—spending `0` model tokens.
+- **Prefix-Bloat Auditor & MCP Profile Manager (`bin/prefix_audit.py` / `atg audit-prefix`, `atg profile`):** Measures fixed per-turn token tax across `GEMINI.md`, `AGENTS.md`, rules, skills, and MCP server schemas, detects volatile date/timestamp cache-busters, and supports `atg profile <list|save|use|show>` with `--servers <csv>` filtering and timestamped `.bak.*` backups.
+- **Cache-TTL Rescue Watcher (`bin/cache_watch.py` / `atg watch`):** Zero-API-call watcher across App, IDE, CLI, and ACP (`--once --json` or continuous `--notify` desktop alerts) warning before the 5-minute prompt-cache TTL expires on `>=80k` threads.
+- **Weighted Cost & Leak Telemetry (`bin/token_report.py` / `atg report --cost`):** Adds weighted input/cached/output burn accounting (`weighted_burn`), automatic leak diagnostics (`leaks`), and full structured `--cost --json` payloads while keeping plain `--json` array-compatible.
+- **Doctor Tuning Advisor (`bin/atg.py`):** Added `atg doctor --tune` for personalized prefix, inline-outline, watcher, and Serena recommendations, plus `inline_outlines_served` and `spin_loops_caught` telemetry counters in `atg stats`.
+- **Expanded Verification Suite (`bin/test_level2_suite.py`):** Expanded from 75 to **83 checks** (new Section 3B covering all 8 v1.4.0 features end-to-end).
+
+---
+
 ## [1.3.4] — 2026-12-21
 
 Global `GEMINI.md` safety, Windows PowerShell 5.1 feasibility, and rule-consistency overhaul based on 6 rounds of blind A/B evaluation.

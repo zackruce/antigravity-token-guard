@@ -2,7 +2,7 @@
 
 Installs into `~/.gemini/` (or `$GEMINI_HOME`):
   - `GEMINI.md` (backs up existing file to `GEMINI.md.bak.<timestamp>` if different)
-  - `bin/{_common,atg,token_guard,outline,run_bounded,token_report,idle_compact,configure_serena,test_level2_suite}.py`
+  - `bin/{_common,atg,token_guard,outline,run_bounded,token_report,handoff,prefix_audit,cache_watch,idle_compact,configure_serena,test_level2_suite}.py`
   - `antigravity-cli/statusline.py`
   - Merges `token-guard` into `config/hooks.json` with absolute interpreter + hook paths without clobbering user hooks
   - Optionally configures `antigravity-cli/settings.json` statusLine
@@ -35,6 +35,9 @@ BIN_SCRIPTS = (
     "outline.py",
     "run_bounded.py",
     "token_report.py",
+    "handoff.py",
+    "prefix_audit.py",
+    "cache_watch.py",
     "idle_compact.py",
     "configure_serena.py",
     "test_level2_suite.py",

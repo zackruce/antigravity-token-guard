@@ -33,14 +33,10 @@ Automatic behaviors (100% quality-preserving, zero vision/binary interference, f
          `.mcp.json`, skills/rules) mid-thread on >=80k chats to prevent accidental 200k+ prompt-cache invalidation.
 """
 
-from datetime import datetime, timezone
-import glob
 import hashlib
 import json
 import os
 import re
-import shlex
-import shutil
 import sys
 import time
 
@@ -88,6 +84,19 @@ READ_BOARD_DEFAULT_LIMIT = env_int("ATG_BOARD_DEFAULT_LIMIT", "TOKEN_GUARD_BOARD
 PREFIX_PROTECT_TOKENS = env_int("ATG_PREFIX_GUARD_CTX", "TOKEN_GUARD_PREFIX_PROTECT_TOKENS", 80_000, min_val=1)
 DUP_READ_STEP_WINDOW = env_int("ATG_DUP_WINDOW", "TOKEN_GUARD_DUP_WINDOW", 15, min_val=1)
 AUTO_WRAP_COMMANDS = env_bool("ATG_AUTO_WRAP_COMMANDS", "TOKEN_GUARD_AUTO_WRAP_COMMANDS", True)
+INLINE_OUTLINE_ENABLED = env_bool("ATG_INLINE_OUTLINE", "TOKEN_GUARD_INLINE_OUTLINE", True)
+INLINE_OUTLINE_MIN_LINES = env_int("ATG_INLINE_OUTLINE_MIN_LINES", None, 350, min_val=50)
+INLINE_OUTLINE_MIN_CTX = env_int("ATG_INLINE_OUTLINE_MIN_CTX", None, 25_000, min_val=0)
+INLINE_OUTLINE_MAX_ITEMS = env_int("ATG_INLINE_OUTLINE_MAX_ITEMS", None, 35, min_val=5)
+ADAPTIVE_CAPS = env_bool("ATG_ADAPTIVE_CAPS", "TOKEN_GUARD_ADAPTIVE_CAPS", True)
+SPIN_LOOP_LIMIT = env_int("ATG_SPIN_LOOP_LIMIT", "TOKEN_GUARD_SPIN_LOOP_LIMIT", 3, min_val=0)
+
+INLINE_OUTLINE_EXTS = frozenset({
+    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go",
+    ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".kt",
+    ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".sql",
+    ".json", ".yml", ".yaml", ".toml", ".md",
+})
 
 MAX_TRACKED_READS = 40
 MAX_TRACKED_SEARCHES = 30
@@ -148,13 +157,15 @@ NOISY_CMD_RE = re.compile(
     r"^(?:"
     r"cargo\s+(?:check|test|build|clippy|nextest|bench)\b"
     r"|pytest\b"
-    r"|python(?:3)?\s+-m\s+(?:pytest|unittest)\b"
+    r"|python(?:3)?\s+-m\s+(?:pytest|unittest|mypy|ruff|flake8|pylint)\b"
     r"|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build|lint|check|typecheck))\b"
     r"|go\s+(?:test|build|vet)\b"
     r"|dotnet\s+(?:build|test)\b"
     r"|(?:mvn|gradle|gradlew|\./gradlew)\s+(?:test|build|check|verify)\b"
     r"|make(?:\s+(?:test|check|build|all))?\b"
     r"|(?:rg|grep|git\s+grep)\s+"
+    r"|git\s+(?:diff|show|log)\b"
+    r"|(?:tsc|eslint|vitest|jest|ruff|mypy|flake8|pylint|ctest|ninja|msbuild|phpunit|rspec)\b"
     r")",
     re.IGNORECASE,
 )
@@ -200,6 +211,8 @@ def _chunk_sort_key(path: str) -> tuple[float, str]:
 
 def _resolve_transcript_candidates(transcript_path: str, conv_id: str = "") -> list[str]:
     """Return ordered existing transcript JSONL candidates, including chunked logs."""
+    import glob
+
     candidates: list[str] = []
     if transcript_path:
         log_dir = os.path.dirname(transcript_path)
@@ -346,6 +359,8 @@ def _save_conv_state(conv_path: str, conv_state: dict) -> None:
 def _record_stats(deltas: dict[str, int]) -> None:
     if not deltas:
         return
+    from datetime import datetime, timezone
+
     with _state_lock(STATS_LOCK_PATH):
         stats = _load_json_dict(STATS_PATH)
         for key, delta in deltas.items():
@@ -382,6 +397,7 @@ def _parse_conv_state(raw) -> dict:
     if isinstance(raw, dict):
         reads = raw.get("seen_reads")
         searches = raw.get("seen_searches")
+        cmds = raw.get("recent_cmds")
         return {
             "threshold": int(raw.get("threshold") or 0),
             "last_idle_ts": str(raw.get("last_idle_ts") or ""),
@@ -389,6 +405,7 @@ def _parse_conv_state(raw) -> dict:
             "last_ctx": int(raw.get("last_ctx") or 0),
             "seen_reads": reads if isinstance(reads, dict) else {},
             "seen_searches": searches if isinstance(searches, dict) else {},
+            "recent_cmds": cmds if isinstance(cmds, list) else [],
             "serena_brief_hint": bool(raw.get("serena_brief_hint", False)),
         }
     try:
@@ -399,6 +416,7 @@ def _parse_conv_state(raw) -> dict:
             "last_ctx": 0,
             "seen_reads": {},
             "seen_searches": {},
+            "recent_cmds": [],
             "serena_brief_hint": False,
         }
     except Exception:
@@ -409,6 +427,7 @@ def _parse_conv_state(raw) -> dict:
             "last_ctx": 0,
             "seen_reads": {},
             "seen_searches": {},
+            "recent_cmds": [],
             "serena_brief_hint": False,
         }
 
@@ -416,6 +435,8 @@ def _parse_conv_state(raw) -> dict:
 def _idle_seconds(created_at: str) -> float:
     if not created_at:
         return 0.0
+    from datetime import datetime, timezone
+
     try:
         dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -469,6 +490,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
             conv_state["threshold"] = new_floor
             conv_state["seen_reads"] = {}
             conv_state["seen_searches"] = {}
+            conv_state["recent_cmds"] = []
             last_notified = new_floor
             dirty = True
 
@@ -768,6 +790,8 @@ def _command_executable_available(first_token: str, cwd: str | None = None) -> b
         if cwd and os.path.isfile(os.path.join(cwd, first_token)):
             return True
         return False
+    import shutil
+
     return shutil.which(first_token) is not None
 
 
@@ -776,7 +800,7 @@ def _maybe_wrap_noisy_command(cmd: str, cwd: str | None = None) -> str | None:
     if not AUTO_WRAP_COMMANDS or not cmd or not os.path.isfile(RUN_BOUNDED_PATH):
         return None
     stripped = cmd.strip()
-    if not stripped or "run_bounded.py" in stripped or "outline.py" in stripped:
+    if not stripped or "run_bounded.py" in stripped or "outline.py" in stripped or "erza-heart" in stripped:
         return None
     if not _is_safe_simple_command(stripped):
         return None
@@ -789,6 +813,8 @@ def _maybe_wrap_noisy_command(cmd: str, cwd: str | None = None) -> str | None:
     if exe and " " not in exe:
         py_exe = exe
     elif exe and os.name != "nt":
+        import shlex
+
         py_exe = shlex.quote(exe)
     else:
         py_exe = "python" if os.name == "nt" else "python3"
@@ -801,14 +827,54 @@ def _invalidate_file_reads(seen: dict, norm_path: str) -> bool:
     sl_prefix = f"single_line:{norm_path}|"
     sw_prefix = f"subwarn:{norm_path}|"
     noise_key = f"noise:{norm_path}"
+    outline_key = f"outline:{norm_path}"
     to_drop = [
         k
         for k in seen.keys()
-        if k.startswith(prefix) or k.startswith(sl_prefix) or k.startswith(sw_prefix) or k == noise_key
+        if k.startswith(prefix)
+        or k.startswith(sl_prefix)
+        or k.startswith(sw_prefix)
+        or k in (noise_key, outline_key)
     ]
     for k in to_drop:
         seen.pop(k, None)
     return bool(to_drop)
+
+
+def _adaptive_caps_for_ctx(ctx_tokens: int) -> tuple[int, int, int]:
+    """Scale read budgets smoothly as conversation context grows."""
+    if not ADAPTIVE_CAPS or ctx_tokens < 120_000:
+        return UNBOUNDED_CAP_LINES, MAX_BOUNDED_SPAN_LINES, MAX_READ_BYTES
+    if ctx_tokens >= 180_000:
+        return (
+            min(UNBOUNDED_CAP_LINES, 100),
+            min(MAX_BOUNDED_SPAN_LINES, 120),
+            min(MAX_READ_BYTES, 10_240),
+        )
+    return (
+        min(UNBOUNDED_CAP_LINES, 150),
+        min(MAX_BOUNDED_SPAN_LINES, 180),
+        min(MAX_READ_BYTES, 12_288),
+    )
+
+
+def _try_inline_outline(path: str) -> tuple[int, str] | None:
+    """Build a compact in-process [Lstart-Lend] symbol outline for large unbounded reads."""
+    try:
+        import outline as outline_mod
+
+        rec = outline_mod._build_outline_record(path, max_items=INLINE_OUTLINE_MAX_ITEMS)
+        if not rec or rec.get("total_lines", 0) < INLINE_OUTLINE_MIN_LINES:
+            return None
+        items = rec.get("items") or []
+        if len(items) < 2:
+            return None
+        body_lines = list(items)
+        if rec.get("omitted", 0) > 0:
+            body_lines.append(f"... ({rec['omitted']} more symbols; use outline.py --filter <name>)")
+        return int(rec["total_lines"]), "\n".join(body_lines)
+    except Exception:
+        return None
 
 
 def _find_covering_read(seen: dict, norm_path: str, start_line: int, eff_end: int, mtime_ns: int, step_idx: int) -> tuple[str, dict] | None:
@@ -895,6 +961,43 @@ def _handle_pre_tool_use(payload: dict) -> dict:
     if name == "run_command":
         cmd_key = "CommandLine" if "CommandLine" in args else ("command" if "command" in args else "")
         if cmd_key:
+            raw_cmd = str(args.get(cmd_key) or "")
+            conv_id = str(payload.get("conversationId") or "")
+            step_idx_raw = payload.get("stepIdx")
+            if SPIN_LOOP_LIMIT >= 2 and conv_id and isinstance(step_idx_raw, int) and raw_cmd.strip():
+                norm_cmd = " ".join(raw_cmd.strip().split())
+                conv_path = _conv_path(conv_id)
+                spin_denied = False
+                with _state_lock(conv_path + ".lock"):
+                    conv_state = _parse_conv_state(_load_json_dict(conv_path))
+                    recent = [
+                        c for c in conv_state.get("recent_cmds", [])
+                        if isinstance(c, dict)
+                        and 0 <= (step_idx_raw - int(c.get("step", -999))) <= DUP_READ_STEP_WINDOW
+                    ]
+                    same = [c for c in recent if c.get("cmd") == norm_cmd]
+                    already_warned = any(c.get("warned", False) for c in same)
+                    if len(same) >= (SPIN_LOOP_LIMIT - 1) and not already_warned:
+                        recent.append({"cmd": norm_cmd, "step": step_idx_raw, "warned": True})
+                        conv_state["recent_cmds"] = recent[-10:]
+                        _save_conv_state(conv_path, conv_state)
+                        spin_denied = True
+                    else:
+                        if already_warned:
+                            recent = [c for c in recent if c.get("cmd") != norm_cmd]
+                        recent.append({"cmd": norm_cmd, "step": step_idx_raw, "warned": False})
+                        conv_state["recent_cmds"] = recent[-10:]
+                        _save_conv_state(conv_path, conv_state)
+                if spin_denied:
+                    _record_stats({"spin_loops_caught": 1})
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Token Guard: Same command (`{norm_cmd[:100]}`) ran {SPIN_LOOP_LIMIT}x with no file edits "
+                            "in between. Inspect the previous output/spill log or adjust your approach, "
+                            "or retry once to force re-run."
+                        ),
+                    }
             cmd_cwd = str(
                 args.get("Cwd")
                 or args.get("cwd")
@@ -903,7 +1006,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                 or payload.get("workspace_root")
                 or ""
             ).strip() or None
-            wrapped = _maybe_wrap_noisy_command(str(args.get(cmd_key) or ""), cwd=cmd_cwd)
+            wrapped = _maybe_wrap_noisy_command(raw_cmd, cwd=cmd_cwd)
             if wrapped:
                 _record_stats({"commands_bounded": 1})
                 return {
@@ -970,6 +1073,9 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                 changed = _invalidate_file_reads(conv_state["seen_reads"], norm_path)
                 if conv_state["seen_searches"]:
                     conv_state["seen_searches"] = {}
+                    changed = True
+                if conv_state["recent_cmds"]:
+                    conv_state["recent_cmds"] = []
                     changed = True
                 if changed:
                     _save_conv_state(conv_path, conv_state)
@@ -1063,9 +1169,13 @@ def _handle_pre_tool_use(payload: dict) -> dict:
         if req_end is not None and req_end < start_line:
             return {"decision": "allow"}
 
-        line_cap = UNBOUNDED_CAP_LINES if req_end is None else MAX_BOUNDED_SPAN_LINES
+        conv_ctx = 0
+        if conv_id:
+            conv_ctx = _parse_conv_state(_load_json_dict(_conv_path(conv_id)))["last_ctx"]
+        eff_unbounded_cap, eff_bounded_cap, eff_max_bytes = _adaptive_caps_for_ctx(conv_ctx)
+        line_cap = eff_unbounded_cap if req_end is None else eff_bounded_cap
         eff_end, needs_cap, seen_lines, max_line_bytes, max_line_no = _inspect_slice(
-            path, start_line, req_end, line_cap, MAX_READ_BYTES
+            path, start_line, req_end, line_cap, eff_max_bytes
         )
 
         stat_deltas: dict[str, int] = {}
@@ -1109,6 +1219,47 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         }
                     else:
                         seen.pop(sl_key, None)
+
+                # Inline Auto-Outline: on unbounded reads of large supported files in active sessions,
+                # return a compact [Lstart-Lend] symbol map directly in the single-deny guidance so
+                # the agent jumps straight to the target symbol without burning a turn on L1-200 imports.
+                if (
+                    deny_result is None
+                    and INLINE_OUTLINE_ENABLED
+                    and needs_cap
+                    and start_val is None
+                    and end_val is None
+                    and not noise_retry
+                    and ext in INLINE_OUTLINE_EXTS
+                    and conv_state["last_ctx"] >= INLINE_OUTLINE_MIN_CTX
+                ):
+                    ol_key = f"outline:{norm_path}"
+                    prev_ol = seen.get(ol_key)
+                    already_outlined = (
+                        isinstance(prev_ol, dict)
+                        and prev_ol.get("mtime_ns") == mtime_ns
+                        and 0 <= (step_idx_raw - int(prev_ol.get("step", -999))) <= DUP_READ_STEP_WINDOW
+                        and prev_ol.get("warned", False)
+                    )
+                    if not already_outlined:
+                        ol_res = _try_inline_outline(path)
+                        if ol_res is not None:
+                            ol_total_lines, ol_text = ol_res
+                            seen[ol_key] = {"mtime_ns": mtime_ns, "step": step_idx_raw, "warned": True}
+                            conv_state["seen_reads"] = seen
+                            _save_conv_state(conv_path, conv_state)
+                            stat_deltas["inline_outlines_served"] = 1
+                            stat_deltas["lines_saved_est"] = max(0, ol_total_lines - len(ol_text.splitlines()))
+                            deny_result = {
+                                "decision": "deny",
+                                "reason": (
+                                    f"Token Guard [Inline Outline]: {os.path.basename(path)} ({ol_total_lines} lines). "
+                                    "Pick exact StartLine/EndLine from this map (or retry unbounded to read L1-200):\n"
+                                    + ol_text
+                                ),
+                            }
+                    else:
+                        seen.pop(ol_key, None)
 
                 if deny_result is None:
                     # Duplicate unchanged slice (exact, sub-slice, or contiguous-union) detection within recent steps

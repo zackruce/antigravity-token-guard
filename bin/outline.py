@@ -482,13 +482,109 @@ def outline_file(path: str, max_items: int = 120, filter_substr: str = "", as_js
     return 0
 
 
+def _parse_symbol_spans(items: list[str]) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    pat = re.compile(r"^L(\d+)-L(\d+):\s*(.+)$")
+    for it in items:
+        m = pat.match(it)
+        if m:
+            spans.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+    return spans
+
+
+def outline_git_diff(rev: str = "", cached: bool = False, cwd: str = "", filter_substr: str = "", max_items: int = 120) -> dict:
+    """Run git diff and map each changed hunk to its enclosing local symbol & exact lines."""
+    import subprocess
+
+    work_dir = os.path.abspath(cwd) if cwd else os.getcwd()
+    cmd = ["git", "diff", "-U0"]
+    if cached:
+        cmd.append("--cached")
+    if rev:
+        cmd.append(rev)
+    proc = subprocess.run(cmd, cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or f"git diff exited with {proc.returncode}")
+
+    diff_text = proc.stdout.decode("utf-8", errors="replace")
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+    files_out: list[dict] = []
+    cur_file = ""
+    cur_hunks: list[tuple[int, int]] = []
+    cur_adds = 0
+    cur_dels = 0
+
+    def _flush() -> None:
+        if not cur_file:
+            return
+        full_p = os.path.join(work_dir, cur_file)
+        spans: list[tuple[int, int, str]] = []
+        if os.path.isfile(full_p):
+            rec = _build_outline_record(full_p, max_items=500)
+            if rec:
+                spans = _parse_symbol_spans(rec["items"])
+        syms: list[str] = []
+        seen_s: set[str] = set()
+        for h_start, h_end in cur_hunks:
+            matched_sym = ""
+            for s_l, e_l, lbl in spans:
+                if s_l <= h_end and e_l >= h_start:
+                    matched_sym = f"L{s_l}-L{e_l}: {lbl}"
+            entry = matched_sym or f"L{h_start}-L{h_end}"
+            if entry not in seen_s:
+                seen_s.add(entry)
+                syms.append(entry)
+        files_out.append({"file": cur_file, "adds": cur_adds, "dels": cur_dels, "hunks": [f"L{s}-L{e}" for s, e in cur_hunks], "symbols": syms})
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            _flush(); cur_file = line.split(" b/", 1)[1].strip() if " b/" in line else ""; cur_hunks = []; cur_adds = 0; cur_dels = 0
+        elif line.startswith("@@ "):
+            hm = hunk_re.match(line)
+            if hm:
+                st = int(hm.group(1)); cnt = int(hm.group(2)) if hm.group(2) is not None else 1; cur_hunks.append((st, st + max(0, cnt - 1)))
+        elif line.startswith("+") and not line.startswith("+++"): cur_adds += 1
+        elif line.startswith("-") and not line.startswith("---"): cur_dels += 1
+    _flush()
+    if filter_substr:
+        needle = filter_substr.lower()
+        files_out = [f for f in files_out if needle in f["file"].lower() or any(needle in s.lower() for s in f["symbols"])]
+    return {"mode": "git_diff", "cwd": work_dir, "rev": rev, "cached": cached, "total_files": len(files_out), "files": files_out[:max_items], "omitted": max(0, len(files_out) - max_items)}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fast [start-end] symbol & structure outliner")
-    parser.add_argument("file_paths", nargs="+", help="Path(s) to source, shell, SQL, markdown, JSON, YAML, TOML, diff, or log files")
+    parser.add_argument("file_paths", nargs="*", help="Path(s) to source, shell, SQL, markdown, JSON, YAML, TOML, diff, or log files")
+    parser.add_argument("--git-diff", nargs="?", const="", default=None, metavar="REV", help="Outline live git diff hunks mapped to enclosing symbols")
+    parser.add_argument("--cached", action="store_true", help="With --git-diff, inspect staged changes")
+    parser.add_argument("--cwd", default="", help="With --git-diff, repository directory (default: cwd)")
     parser.add_argument("--filter", "-f", default="", help="Case-insensitive symbol substring filter")
     parser.add_argument("--max", "-m", type=int, default=120, help="Maximum symbols to print per file")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args()
+
+    if args.git_diff is not None:
+        try:
+            res = outline_git_diff(rev=args.git_diff, cached=args.cached, cwd=args.cwd, filter_substr=args.filter, max_items=max(1, args.max))
+        except Exception as exc:
+            print(f"git diff outline failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        if not res["files"]:
+            print("(no git diff changes)")
+            return 0
+        for f in res["files"]:
+            print(f"{f['file']} (+{f['adds']}/-{f['dels']})")
+            for sym in f["symbols"][:12]:
+                print(f"  {sym}")
+        return 0
+
+    if not args.file_paths:
+        parser.print_usage(sys.stderr)
+        return 2
 
     if len(args.file_paths) == 1:
         return outline_file(args.file_paths[0], max_items=args.max, filter_substr=args.filter, as_json=args.json)

@@ -1500,11 +1500,102 @@ def run_before_after_token_benchmark(big_rs: str, big_json: str, serena_bench: d
     print(f"     MEASURED SPEEDUP FACTOR: Total={base_tot/max(1,l2_tot):.2f}x | Uncached={base_uncached/max(1,sim_uncached_l2):.2f}x (before turn-count reduction from Serena REPL batching)")
 
 
+def test_v140_features(tmp_dir: str) -> None:
+    print("\n=== 3B. v1.4.0 UPGRADE SUITE ===")
+    big_py = os.path.join(tmp_dir, "inline_mod.py")
+    blocks = [f"def worker_{i}(x):\n" + "\n".join(f"    x += {j}" for j in range(20)) + "\n    return x\n" for i in range(18)]
+    open(big_py, "w", encoding="utf-8").write("\n".join(blocks))
+    g_mock = os.path.join(tmp_dir, "g_v140")
+    os.makedirs(os.path.join(g_mock, "cache"), exist_ok=True)
+    tr_ol_dir = os.path.join(tmp_dir, "tr_ol_dir")
+    os.makedirs(tr_ol_dir, exist_ok=True)
+    tr_ol = os.path.join(tr_ol_dir, "transcript.jsonl")
+    open(tr_ol, "w", encoding="utf-8").write(json.dumps({"input_tokens": 4000, "cache_read_tokens": 36000}) + "\n")
+    run_hook({"hookEventName": "PreInvocation", "conversationId": "__v140_ol__", "transcriptPath": tr_ol}, env_extra={"GEMINI_HOME": g_mock})
+    ro1, _, _ = run_hook({"hookEventName": "PreToolUse", "conversationId": "__v140_ol__", "stepIdx": 1, "toolCall": {"name": "read_file", "args": {"Path": big_py}}}, env_extra={"GEMINI_HOME": g_mock})
+    ro2, _, _ = run_hook({"hookEventName": "PreToolUse", "conversationId": "__v140_ol__", "stepIdx": 2, "toolCall": {"name": "read_file", "args": {"Path": big_py}}}, env_extra={"GEMINI_HOME": g_mock})
+    check("v1.4.0 Inline Auto-Outline denies once w/ map -> retry allows capped 1..200", ro1.get("decision") == "deny" and "Inline Outline" in ro1.get("reason", "") and "worker_0" in ro1.get("reason", "") and ro2.get("overwrite") == {"StartLine": 1, "EndLine": 200}, f"{ro1}->{ro2}")
+    tr_150_dir = os.path.join(tmp_dir, "tr_150_dir")
+    os.makedirs(tr_150_dir, exist_ok=True)
+    tr_150 = os.path.join(tr_150_dir, "transcript.jsonl")
+    open(tr_150, "w", encoding="utf-8").write(json.dumps({"input_tokens": 5000, "cache_read_tokens": 145000}) + "\n")
+    run_hook({"hookEventName": "PreInvocation", "conversationId": "__v140_ad150__", "transcriptPath": tr_150}, env_extra={"GEMINI_HOME": g_mock})
+    ra150, _, _ = run_hook({"hookEventName": "PreToolUse", "conversationId": "__v140_ad150__", "stepIdx": 1, "toolCall": {"name": "read_file", "args": {"Path": big_py}}}, env_extra={"GEMINI_HOME": g_mock, "ATG_INLINE_OUTLINE": "0"})
+    tr_200_dir = os.path.join(tmp_dir, "tr_200_dir")
+    os.makedirs(tr_200_dir, exist_ok=True)
+    tr_200 = os.path.join(tr_200_dir, "transcript.jsonl")
+    open(tr_200, "w", encoding="utf-8").write(json.dumps({"input_tokens": 5000, "cache_read_tokens": 195000}) + "\n")
+    run_hook({"hookEventName": "PreInvocation", "conversationId": "__v140_ad200__", "transcriptPath": tr_200}, env_extra={"GEMINI_HOME": g_mock})
+    ra200, _, _ = run_hook({"hookEventName": "PreToolUse", "conversationId": "__v140_ad200__", "stepIdx": 1, "toolCall": {"name": "read_file", "args": {"Path": big_py}}}, env_extra={"GEMINI_HOME": g_mock, "ATG_INLINE_OUTLINE": "0"})
+    check("v1.4.0 Adaptive caps tighten to 150L @150k and 100L @200k", ra150.get("overwrite") == {"StartLine": 1, "EndLine": 150} and ra200.get("overwrite") == {"StartLine": 1, "EndLine": 100}, f"{ra150}|{ra200}")
+    sp_res = [run_hook({"hookEventName": "PreToolUse", "conversationId": "__v140_spin__", "stepIdx": i, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo spin"}}}, env_extra={"GEMINI_HOME": g_mock})[0] for i in (1, 2, 3, 4)]
+    check("v1.4.0 Spin-loop breaker denies 3rd identical command -> retry allow", [r.get("decision") for r in sp_res] == ["allow", "allow", "deny", "allow"], str(sp_res))
+    err_src = os.path.join(tmp_dir, "boom.py")
+    open(err_src, "w", encoding="utf-8").write("a = 1\nb = 2\nraise ValueError('kaboom')\nc = 3\nd = 4\n")
+    rb_py = os.path.join(BIN_DIR, "run_bounded.py")
+    err_src_fwd = err_src.replace("\\", "/")
+    spam_cmd = f"import sys; print('x'*20000); print('File \"{err_src_fwd}\", line 3, in main\\nValueError: kaboom'); sys.exit(2)"
+    p_rb = subprocess.run([sys.executable, rb_py, "--error-context", "1", "--", sys.executable, "-c", spam_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    rb_out = p_rb.stdout.decode("utf-8", errors="replace")
+    check("v1.4.0 run_bounded --error-context embeds +-1 source snippet", p_rb.returncode == 2 and "ERROR SOURCE SNIPPETS" in rb_out and "raise ValueError" in rb_out, rb_out[-240:])
+    repo_tmp = os.path.join(tmp_dir, "git_ol")
+    os.makedirs(repo_tmp, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo_tmp, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=repo_tmp, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo_tmp, check=True)
+    sample_f = os.path.join(repo_tmp, "app.py")
+    open(sample_f, "w", encoding="utf-8").write("def alpha():\n    return 1\n\ndef beta():\n    return 2\n")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_tmp, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_tmp, check=True)
+    open(sample_f, "w", encoding="utf-8").write("def alpha():\n    return 1\n\ndef beta():\n    return 42\n")
+    ol_py = os.path.join(BIN_DIR, "outline.py")
+    p_gd = subprocess.run([sys.executable, ol_py, "--git-diff", "--cwd", repo_tmp, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    gd_ok = False
+    try:
+        gd = json.loads(p_gd.stdout.decode("utf-8"))
+        gd_ok = gd.get("total_files") == 1 and any("beta" in s for s in gd["files"][0]["symbols"])
+    except Exception:
+        pass
+    check("v1.4.0 outline --git-diff maps hunk to enclosing symbol beta()", p_gd.returncode == 0 and gd_ok)
+    atg_py = os.path.join(BIN_DIR, "atg.py")
+    ho_out = os.path.join(repo_tmp, "HANDOFF.md")
+    p_ho = subprocess.run([sys.executable, atg_py, "handoff", "--workspace", repo_tmp, "--out", ho_out], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ho_lines = open(ho_out, "r", encoding="utf-8").read().splitlines() if os.path.isfile(ho_out) else []
+    check("v1.4.0 atg handoff writes <=30-line HANDOFF.md with git delta", p_ho.returncode == 0 and 5 <= len(ho_lines) <= 30 and any("app.py" in l for l in ho_lines), f"lines={len(ho_lines)}")
+    os.makedirs(os.path.join(g_mock, "antigravity"), exist_ok=True)
+    open(os.path.join(g_mock, "GEMINI.md"), "w", encoding="utf-8").write("# Rules\n" + "x" * 400)
+    mcp_cfg_p = os.path.join(g_mock, "antigravity", "mcp_config.json")
+    open(mcp_cfg_p, "w", encoding="utf-8").write(json.dumps({"mcpServers": {"serena": {"command": "serena"}, "extra": {"command": "x"}}}))
+    env_m = dict(os.environ, GEMINI_HOME=g_mock)
+    p_ap = subprocess.run([sys.executable, atg_py, "audit-prefix", "--json"], env=env_m, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ap_ok = False
+    try:
+        apd = json.loads(p_ap.stdout.decode("utf-8"))
+        ap_ok = apd.get("totals", {}).get("total_prefix_est_tokens", 0) > 0 and len(apd.get("mcp_servers", [])) == 2
+    except Exception:
+        pass
+    p_ps = subprocess.run([sys.executable, atg_py, "profile", "save", "lean", "--servers", "serena"], env=env_m, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_pu = subprocess.run([sys.executable, atg_py, "profile", "use", "lean"], env=env_m, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    mc_after = json.loads(open(mcp_cfg_p, encoding="utf-8").read())
+    check("v1.4.0 audit-prefix & profile save/use filter MCP servers cleanly", p_ap.returncode == 0 and ap_ok and p_ps.returncode == 0 and p_pu.returncode == 0 and list(mc_after.get("mcpServers", {}).keys()) == ["serena"])
+    p_w = subprocess.run([sys.executable, atg_py, "watch", "--once", "--json"], env=env_m, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    w_ok = p_w.returncode == 0 and "sessions" in p_w.stdout.decode("utf-8", errors="replace")
+    p_rc = subprocess.run([sys.executable, atg_py, "report", "7", "--cost", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    rc_ok = False
+    try:
+        rcd = json.loads(p_rc.stdout.decode("utf-8"))
+        rc_ok = isinstance(rcd, dict) and "weighted_burn" in rcd and "leaks" in rcd
+    except Exception:
+        pass
+    check("v1.4.0 watch --once --json & report --cost --json return valid telemetry", w_ok and rc_ok)
+
+
 def main() -> int:
     tmp_dir = tempfile.mkdtemp(prefix="agy_l2_test_")
     try:
         big_rs, big_json, _ = test_hooks_and_guards(tmp_dir)
         test_outline_bounded_statusline(tmp_dir, big_rs, big_json)
+        test_v140_features(tmp_dir)
         serena_bench = test_serena_live_and_benchmark()
         run_before_after_token_benchmark(big_rs, big_json, serena_bench)
     finally:

@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 
-ATG_VERSION = "1.3.4"
+ATG_VERSION = "1.4.0"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -50,6 +50,7 @@ def _extract_hook_python(hooks_dict: dict) -> str:
 def _cmd_doctor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="atg doctor", description="Verify Token Guard installation health")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
+    parser.add_argument("--tune", action="store_true", help="Emit personalized quota-tuning recommendations from prefix & stats")
     args = parser.parse_args(argv)
 
     g_root = _gemini_root()
@@ -67,6 +68,9 @@ def _cmd_doctor(argv: list[str]) -> int:
         os.path.join("bin", "token_report.py"),
         os.path.join("bin", "idle_compact.py"),
         os.path.join("bin", "configure_serena.py"),
+        os.path.join("bin", "handoff.py"),
+        os.path.join("bin", "prefix_audit.py"),
+        os.path.join("bin", "cache_watch.py"),
         os.path.join("antigravity-cli", "statusline.py"),
     ):
         full = os.path.join(g_root, rel)
@@ -151,27 +155,34 @@ def _cmd_doctor(argv: list[str]) -> int:
             failed += 1
         rows.append({"label": label, "status": status, "ok": ok, "detail": detail})
 
+    tuning: list[str] = []
+    if args.tune:
+        try:
+            import prefix_audit as pa
+            tuning.extend(pa.audit_prefix(g_root=g_root).get("recommendations", []))
+        except Exception:
+            pass
+        st_data = _load_json_dict(os.path.join(g_root, "cache", "token_guard_stats.json"))
+        if int(st_data.get("reads_capped") or 0) >= 10 and int(st_data.get("inline_outlines_served") or 0) == 0:
+            tuning.append("Set ATG_INLINE_OUTLINE_MIN_CTX=0 to serve inline symbol outlines even on turn-1 unbounded reads.")
+        if int(st_data.get("idle_tips_emitted") or 0) >= 3:
+            tuning.append("Run `atg watch --notify` in the background to get desktop alerts 45-60s before your 5m prompt cache expires.")
+        if not serena_path:
+            tuning.append("Install Serena LSP MCP and run `atg serena` for 15x-500x smaller symbol navigation.")
+        if not tuning:
+            tuning.append("Your setup is well-tuned; keep using `atg handoff` before long breaks.")
     if args.as_json:
-        print(
-            json.dumps(
-                {
-                    "version": ATG_VERSION,
-                    "healthy": failed == 0,
-                    "passed": len(checks) - failed,
-                    "total": len(checks),
-                    "failures": failed,
-                    "checks": rows,
-                },
-                indent=2,
-            )
-        )
+        out_doc = {"version": ATG_VERSION, "healthy": failed == 0, "passed": len(checks) - failed, "total": len(checks), "failures": failed, "checks": rows}
+        if args.tune: out_doc["tuning"] = tuning
+        print(json.dumps(out_doc, indent=2))
         return 0 if failed == 0 else 1
-
     print("=== Antigravity Token Guard Doctor ===")
     for r in rows:
         print(f"  [{r['status']}] {r['label']} ({r['detail']})")
-
     print(f"\nDoctor summary: {len(checks) - failed}/{len(checks)} core checks healthy, {failed} failure(s).")
+    if args.tune:
+        print("\nPersonalized Tuning Recommendations:")
+        for tip in tuning: print(f"  * {tip}")
     return 0 if failed == 0 else 1
 
 
@@ -245,10 +256,12 @@ def _cmd_stats(argv: list[str]) -> int:
         "version": ATG_VERSION,
         "tracked_conversations": tracked_convs,
         "reads_capped": int(raw_stats.get("reads_capped") or 0),
+        "inline_outlines_served": int(raw_stats.get("inline_outlines_served") or 0),
         "dup_reads_blocked": int(raw_stats.get("dup_reads_blocked") or 0),
         "single_line_blocked": int(raw_stats.get("single_line_blocked") or 0),
         "noise_reads_blocked": int(raw_stats.get("noise_reads_blocked") or 0),
         "commands_bounded": int(raw_stats.get("commands_bounded") or 0),
+        "spin_loops_caught": int(raw_stats.get("spin_loops_caught") or 0),
         "dup_searches_blocked": int(raw_stats.get("dup_searches_blocked") or 0),
         "board_capped": int(raw_stats.get("board_capped") or 0),
         "subagents_annotated": int(raw_stats.get("subagents_annotated") or 0),
@@ -271,10 +284,12 @@ def _cmd_stats(argv: list[str]) -> int:
     print(f"=== Antigravity Token Guard Live Telemetry (v{ATG_VERSION}) ===")
     print(f"  Tracked conversations : {summary['tracked_conversations']}")
     print(f"  Oversized reads capped: {summary['reads_capped']}")
+    print(f"  Inline outlines served: {summary['inline_outlines_served']}")
     print(f"  Duplicate reads caught: {summary['dup_reads_blocked']}")
     print(f"  Single-line spills    : {summary['single_line_blocked']}")
     print(f"  High-noise reads guard: {summary['noise_reads_blocked']}")
     print(f"  Noisy cmds auto-bound : {summary['commands_bounded']}")
+    print(f"  Spin loops caught     : {summary['spin_loops_caught']}")
     print(f"  Duplicate searches    : {summary['dup_searches_blocked']}")
     print(f"  Board reads bounded   : {summary['board_capped']}")
     print(f"  Subagents annotated   : {summary['subagents_annotated']}")
@@ -310,6 +325,11 @@ def _cmd_config(argv: list[str]) -> int:
         ("ATG_IDLE_GAP_SECONDS", ("ATG_IDLE_GAP_SECONDS", "TOKEN_GUARD_IDLE_TTL_SECONDS"), tg.IDLE_CACHE_TTL_SECONDS, 300),
         ("ATG_PREFIX_GUARD_CTX", ("ATG_PREFIX_GUARD_CTX", "TOKEN_GUARD_PREFIX_PROTECT_TOKENS"), tg.PREFIX_PROTECT_TOKENS, 80000),
         ("ATG_AUTO_WRAP_COMMANDS", ("ATG_AUTO_WRAP_COMMANDS", "TOKEN_GUARD_AUTO_WRAP_COMMANDS"), tg.AUTO_WRAP_COMMANDS, True),
+        ("ATG_INLINE_OUTLINE", ("ATG_INLINE_OUTLINE", "TOKEN_GUARD_INLINE_OUTLINE"), tg.INLINE_OUTLINE_ENABLED, True),
+        ("ATG_INLINE_OUTLINE_MIN_LINES", ("ATG_INLINE_OUTLINE_MIN_LINES",), tg.INLINE_OUTLINE_MIN_LINES, 350),
+        ("ATG_INLINE_OUTLINE_MIN_CTX", ("ATG_INLINE_OUTLINE_MIN_CTX",), tg.INLINE_OUTLINE_MIN_CTX, 25000),
+        ("ATG_ADAPTIVE_CAPS", ("ATG_ADAPTIVE_CAPS", "TOKEN_GUARD_ADAPTIVE_CAPS"), tg.ADAPTIVE_CAPS, True),
+        ("ATG_SPIN_LOOP_LIMIT", ("ATG_SPIN_LOOP_LIMIT", "TOKEN_GUARD_SPIN_LOOP_LIMIT"), tg.SPIN_LOOP_LIMIT, 3),
     ]
     thresholds = {}
     for primary, aliases, val, default in env_specs:
@@ -356,13 +376,17 @@ def _print_help() -> None:
         f"Antigravity Token Guard v{ATG_VERSION} - Unified Zero-Quality-Loss Pipeline CLI\n\n"
         "Usage: python atg.py <command> [args...]\n\n"
         "Commands:\n"
-        "  doctor        Verify hooks, files, binaries, Serena MCP, and fail-open health (--json)\n"
+        "  doctor        Verify hooks, files, binaries, Serena MCP, and fail-open health (--json, --tune)\n"
         "  stats         Show live hook telemetry & estimated tokens saved (--json, --reset)\n"
         "  config        Show effective thresholds, paths, and active env overrides (--json)\n"
         "  test          Run full regression, concurrency, Serena probe, and benchmark suite\n"
-        "  report        Cross-surface daily token, cache-hit, cold-miss, and top-tool audit (--json, --csv)\n"
-        "  outline       Fast [Lstart-Lend] symbol/structure outliner for large files (multi-file)\n"
-        "  run           Lossless bounded command runner with ANSI-safe spill-to-file & error extraction\n"
+        "  report        Cross-surface daily token, cache-hit, cold-miss, cost & top-tool audit (--json, --csv, --cost)\n"
+        "  outline       Fast [Lstart-Lend] symbol/structure outliner for large files & --git-diff\n"
+        "  run           Lossless bounded command runner with ANSI-safe spill-to-file & error snippets\n"
+        "  handoff       Generate a zero-LLM-token <=30-line HANDOFF.md for fresh-thread resume\n"
+        "  audit-prefix  Audit static prefix bloat (GEMINI.md, rules, skills, MCP schemas)\n"
+        "  profile       Save & switch lean MCP config profiles (list, save, use, show)\n"
+        "  watch         Zero-token prompt-cache TTL watcher with optional desktop alerts (--notify)\n"
         "  compact       Silent idle conversation compactor (--dry-run, --status [--json])\n"
         "  serena        Tune ~/.serena/serena_config.yml for Level 2 operation (--dry-run, --check)\n"
         "  statusline    Antigravity CLI live statusLine formatter (stdin JSON, --compact)\n"
@@ -390,12 +414,19 @@ def main() -> int:
     if cmd == "config":
         return _cmd_config(sys.argv[2:])
 
+    if cmd == "profile":
+        import prefix_audit as pa
+        return pa.cmd_profile(sys.argv[2:])
+
     sub_argv = [f"atg {cmd}"] + sys.argv[2:]
     module_map = {
         "guard": "token_guard",
         "outline": "outline",
         "run": "run_bounded",
         "report": "token_report",
+        "handoff": "handoff",
+        "audit-prefix": "prefix_audit",
+        "watch": "cache_watch",
         "compact": "idle_compact",
         "serena": "configure_serena",
         "statusline": "statusline",

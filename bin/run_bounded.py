@@ -41,6 +41,58 @@ ERR_RE = re.compile(
 MAX_SUMMARY_LINE_CHARS = 400
 MIN_SUMMARY_BUDGET = 512
 MAX_READLINE_BYTES = 131_072
+MAX_ERR_SNIPPETS = 2
+
+ERR_LOC_RES = (
+    re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+)'),
+    re.compile(r'-->\s+([^:\s]+):(\d+)(?::\d+)?'),
+    re.compile(r'([A-Za-z0-9_./\\-]+\.(?:rs|py|ts|tsx|js|jsx|go|c|cpp|h|hpp|java|kt|cs))\((\d+)(?:,\d+)?\)'),
+    re.compile(r'([A-Za-z0-9_./\\-]+\.(?:rs|py|ts|tsx|js|jsx|go|c|cpp|h|hpp|java|kt|cs)):(\d+)(?::\d+)?'),
+)
+
+
+def _extract_error_snippets(err_lines: list[str], radius: int = 2) -> list[str]:
+    """Attach tiny +-radius source previews for the first unique existing file:line frames."""
+    if radius <= 0 or not err_lines:
+        return []
+    seen_locs: set[tuple[str, int]] = set()
+    snippets: list[str] = []
+    for raw in err_lines:
+        for pat in ERR_LOC_RES:
+            m = pat.search(raw)
+            if not m:
+                continue
+            cand_path, line_str = m.group(1), m.group(2)
+            try:
+                lineno = int(line_str)
+            except ValueError:
+                continue
+            if lineno <= 0 or not os.path.isfile(cand_path):
+                continue
+            key = (os.path.normcase(os.path.abspath(cand_path)), lineno)
+            if key in seen_locs:
+                continue
+            seen_locs.add(key)
+            try:
+                with open(cand_path, 'r', encoding='utf-8', errors='replace') as fh:
+                    start = max(1, lineno - radius)
+                    end = lineno + radius
+                    block: list[str] = [f'@ {cand_path}:{lineno}']
+                    for idx, src_line in enumerate(fh, 1):
+                        if idx < start:
+                            continue
+                        if idx > end:
+                            break
+                        marker = '>' if idx == lineno else ' '
+                        block.append(f' {marker} {idx:5d} | {_trunc_line(src_line.rstrip(), 160)}')
+                    if len(block) > 1:
+                        snippets.extend(block)
+            except OSError:
+                continue
+            if len(seen_locs) >= MAX_ERR_SNIPPETS:
+                return snippets
+            break
+    return snippets
 
 
 def _trunc_line(line: str, limit: int = MAX_SUMMARY_LINE_CHARS) -> str:
@@ -137,6 +189,7 @@ def main() -> int:
     parser.add_argument("--tail", type=int, default=TAIL_LINES)
     parser.add_argument("--timeout", type=int, default=0, help="Optional timeout in seconds (0 = none)")
     parser.add_argument("--no-ansi-strip", action="store_true", help="Keep raw ANSI codes when matching/deduping")
+    parser.add_argument("--error-context", type=int, default=2, help="Source context +-N lines for spilled error frames (0 = off)")
     parser.add_argument("rest", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
@@ -322,6 +375,12 @@ def main() -> int:
                 os.remove(log_path)
             except OSError:
                 pass
+        if rc != 0 and args.error_context > 0:
+            dedup_snips = _extract_error_snippets(deduped_text.splitlines(), radius=max(0, args.error_context))
+            if dedup_snips:
+                snip_block = "\n--- ERROR SOURCE SNIPPETS ---\n" + "\n".join(dedup_snips) + "\n"
+                if len(deduped_text) + len(snip_block) <= summary_budget:
+                    deduped_text = deduped_text.rstrip("\n") + snip_block
         sys.stdout.write(deduped_text)
         return rc
 
@@ -329,32 +388,38 @@ def main() -> int:
     tail_start_line = tail_items[0][0] if tail_items else total_lines + 1
     tail_lines = [txt for _, txt in tail_items]
     mid_errors = [txt for lineno, txt in mid_err_candidates if lineno < tail_start_line][:MAX_ERR_LINES]
+    err_snippets = (_extract_error_snippets(mid_errors + tail_lines + head, radius=max(0, args.error_context)) if rc != 0 and args.error_context > 0 else [])
 
     header = (
         f"[run_bounded] Output spilled to {log_path} "
         f"({total_lines} lines, {total_chars:,} chars, exit={rc})"
     )
 
-    def _render(h: list[str], errs: list[str], t: list[str], t_start_line: int) -> str:
+    def _render(h: list[str], errs: list[str], snips: list[str], t: list[str], t_start_line: int) -> str:
         parts = [header, f"--- HEAD (lines 1-{len(h)}) ---", *h]
         if errs:
             parts.extend([f"--- EXTRACTED ERRORS/PANICS IN MIDDLE ({len(errs)} shown) ---", *errs])
+        if snips:
+            parts.extend(["--- ERROR SOURCE SNIPPETS ---", *snips])
         if t:
             parts.extend([f"--- TAIL (lines {t_start_line}-{total_lines}) ---", *t])
         return "\n".join(parts) + "\n"
 
     shown_tail_start_line = tail_start_line
-    rendered = _render(head, mid_errors, tail_lines, shown_tail_start_line)
+    rendered = _render(head, mid_errors, err_snippets, tail_lines, shown_tail_start_line)
     while len(rendered) > summary_budget and (len(head) > 1 or len(tail_lines) > 1):
         if len(head) >= len(tail_lines) and len(head) > 1:
             head.pop()
         elif len(tail_lines) > 1:
             tail_lines.pop(0)
             shown_tail_start_line += 1
-        rendered = _render(head, mid_errors, tail_lines, shown_tail_start_line)
+        rendered = _render(head, mid_errors, err_snippets, tail_lines, shown_tail_start_line)
+    while len(rendered) > summary_budget and err_snippets:
+        err_snippets.clear()
+        rendered = _render(head, mid_errors, err_snippets, tail_lines, shown_tail_start_line)
     while len(rendered) > summary_budget and mid_errors:
         mid_errors.pop()
-        rendered = _render(head, mid_errors, tail_lines, shown_tail_start_line)
+        rendered = _render(head, mid_errors, err_snippets, tail_lines, shown_tail_start_line)
     if len(rendered) > summary_budget:
         suffix = "... [truncated]\n"
         rendered = rendered[: max(0, summary_budget - len(suffix))] + suffix

@@ -116,6 +116,8 @@ def collect(
     surface_filter: str = "",
     by_tool: bool = False,
     top_tools: int = 10,
+    show_cost: bool = False,
+    weights: tuple[float, float, float] = (1.0, 0.1, 4.0),
 ) -> None:
     days = max(1, days)
     cutoff_mtime = time.time() - (days + 2) * 86400
@@ -238,6 +240,7 @@ def collect(
     tot_steps = sum(r["steps"] for r in rows)
     tot_in = sum(r["uncached"] for r in rows)
     tot_ca = sum(r["cached"] for r in rows)
+    tot_out = sum(r["output"] for r in rows)
     tot_cold = sum(r["cold_miss"] for r in rows)
     tot_cold_tok = sum(r["cold_tokens"] for r in rows)
     tot_hi_steps = sum(
@@ -251,8 +254,22 @@ def collect(
     )
     est_cold_savings = max(0, tot_cold_tok - est_lean_cold_tok)
 
+    w_in, w_ca, w_out = weights
+    w_uncached = round(tot_in * w_in)
+    w_cached = round(tot_ca * w_ca)
+    w_output = round(tot_out * w_out)
+    w_total = w_uncached + w_cached + w_output
+    leaks: list[dict] = []
+    if tot_cold > 0 and cold_share_pct >= 20.0:
+        leaks.append({"kind": "cold_misses", "severity": "high" if cold_share_pct >= 40.0 else "medium", "detail": f"{tot_cold} cold misses = {cold_share_pct:.1f}% of uncached burn ({tot_cold_tok:,d} tok); use `atg watch --notify` or `atg handoff`."})
+    if tot_steps > 0 and (tot_hi_steps / tot_steps * 100.0) >= 15.0:
+        leaks.append({"kind": "high_context", "severity": "high", "detail": f"{tot_hi_steps/tot_steps*100:.1f}% of steps ran at >=160k ctx; compact earlier or enable adaptive caps."})
+    for tool_name, chars in global_tool_chars.most_common(3):
+        if chars >= 100_000:
+            leaks.append({"kind": "heavy_tool", "severity": "medium", "detail": f"{tool_name} dumped ~{chars // 4:,d} est. tok across window."})
+
     if as_json:
-        if by_tool:
+        if by_tool or show_cost:
             tools_payload = [
                 {
                     "tool": tool_name,
@@ -285,6 +302,8 @@ def collect(
                             "pct_of_uncached_burn": cold_share_pct,
                             "est_savings_at_50k_ctx": est_cold_savings,
                         },
+                        "weighted_burn": {"weights": {"uncached": w_in, "cached": w_ca, "output": w_out}, "uncached_weighted": w_uncached, "cached_weighted": w_cached, "output_weighted": w_output, "total_weighted": w_total},
+                        "leaks": leaks,
                         "tools": tools_payload,
                     },
                     indent=2,
@@ -346,10 +365,30 @@ def collect(
     else:
         print("(No transcript token records found in the requested window)")
 
+    if show_cost and tot_steps:
+        pct_in = (w_uncached / w_total * 100.0) if w_total else 0.0
+        pct_ca = (w_cached / w_total * 100.0) if w_total else 0.0
+        pct_out = (w_output / w_total * 100.0) if w_total else 0.0
+        print(f"WEIGHTED QUOTA BURN (w={w_in:g}/{w_ca:g}/{w_out:g}): total={w_total:,d} eq-tok | uncached={pct_in:.1f}% | cached={pct_ca:.1f}% | output={pct_out:.1f}%")
+        if leaks:
+            print("TOP LEAK DIAGNOSTICS:")
+            for lk in leaks[:5]:
+                print(f"  [{lk['severity'].upper():6s}] {lk['detail']}")
+
     if by_tool and global_tool_chars:
         print("\nTop Tool Payloads (est. tokens):")
         for tool_name, chars in global_tool_chars.most_common(max(1, top_tools)):
             print(f"  {tool_name:24s} {chars:12,d} chars (~{chars // 4:,d} tok)")
+
+
+def _parse_weights(raw: str) -> tuple[float, float, float]:
+    try:
+        parts = [float(x.strip()) for x in raw.split(",")]
+        if len(parts) == 3 and all(p >= 0 for p in parts):
+            return parts[0], parts[1], parts[2]
+    except ValueError:
+        pass
+    return 1.0, 0.1, 4.0
 
 
 def main() -> int:
@@ -360,6 +399,8 @@ def main() -> int:
     parser.add_argument("--surface", default="", help="Filter by surface (App, IDE, CLI, ACP)")
     parser.add_argument("--by-tool", action="store_true", help="Show top tool payload breakdown")
     parser.add_argument("--top", type=int, default=10, help="Number of top tools to show with --by-tool (default: 10)")
+    parser.add_argument("--cost", action="store_true", help="Show weighted quota-burn breakdown and top leak diagnostics")
+    parser.add_argument("--weights", default="1.0,0.1,4.0", help="Weighted cost multipliers: uncached,cached,output (default: 1.0,0.1,4.0)")
     args = parser.parse_args()
     collect(
         args.days,
@@ -368,6 +409,8 @@ def main() -> int:
         surface_filter=args.surface,
         by_tool=args.by_tool,
         top_tools=args.top,
+        show_cost=args.cost,
+        weights=_parse_weights(args.weights),
     )
     return 0
 
