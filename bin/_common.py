@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import time
 
 SURFACE_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp")
@@ -106,15 +107,34 @@ class FileLock:
         self.acquired = False
 
 
-def atomic_write_text(path: str, text: str) -> None:
+def atomic_write_text(path: str, text: str, mode: int | None = None) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
+    target_mode: int | None = None
+    if os.name != "nt":
+        if mode is not None:
+            target_mode = mode
+        else:
+            try:
+                target_mode = stat.S_IMODE(os.stat(path).st_mode)
+            except OSError:
+                target_mode = None
     tmp_path = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
+        if os.name != "nt" and target_mode is not None:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, target_mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+            try:
+                os.chmod(tmp_path, target_mode)
+            except OSError:
+                pass
+        else:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
         for attempt in range(4):
             try:
                 os.replace(tmp_path, path)
@@ -131,8 +151,8 @@ def atomic_write_text(path: str, text: str) -> None:
                 pass
 
 
-def atomic_write_json(path: str, data, indent: int | None = None) -> None:
+def atomic_write_json(path: str, data, indent: int | None = None, mode: int | None = None) -> None:
     text = json.dumps(data, indent=indent)
     if indent is not None:
         text += "\n"
-    atomic_write_text(path, text)
+    atomic_write_text(path, text, mode=mode)

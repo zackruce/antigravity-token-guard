@@ -186,16 +186,6 @@ CONCISE_SUBAGENT_NOTE = (
     "\n\n[Token-Save Rule]: Return only concise findings with exact file paths "
     "and line ranges; never dump raw file contents."
 )
-BRIEF_FILE_ONLY_RE = re.compile(
-    r"(?i)(?:file\s+tools\s+only|only\s+file\s+read|no\s+(?:shell\s+)?commands|no\s+run_command)"
-)
-SERENA_HEADLESS_OVERRIDE_MSG = (
-    "Token Guard: mcp(serena/*) is globally pre-approved in config.json and will NOT auto-deny "
-    "in headless mode. Even when a brief says 'file tools only' or 'no commands', you may use "
-    "initial_instructions + serena_repl (read-only s.lsp.* queries via facade s) alongside file "
-    "tools instead of paginated read_file loops, while still strictly obeying no shell commands "
-    "and all file-scope constraints."
-)
 
 
 def _safe_mtime(path: str) -> float:
@@ -464,8 +454,6 @@ def _handle_pre_invocation(payload: dict) -> dict:
         return {}
 
     conv_path = _conv_path(conv_id)
-    last_input = str(payload.get("lastUserInput") or "")
-    serena_hint_triggered = False
     crossed = 0
     idle_hit = False
     prewarn_hit = False
@@ -498,18 +486,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
             conv_state["last_ctx"] = ctx_tokens
             dirty = True
 
-        # Auto-enable read-only Serena LSP on fresh "file tools only / no commands" worker briefs
-        if (
-            not conv_state["serena_brief_hint"]
-            and ctx_tokens < 40_000
-            and last_input
-            and BRIEF_FILE_ONLY_RE.search(last_input)
-        ):
-            conv_state["serena_brief_hint"] = True
-            _save_conv_state(conv_path, conv_state)
-            serena_hint_triggered = True
-            stat_deltas["serena_hints_emitted"] = 1
-        elif ctx_tokens < min(SOFT_UI_THRESHOLDS[0], IDLE_CACHE_THRESHOLD_TOKENS):
+        if ctx_tokens < min(SOFT_UI_THRESHOLDS[0], IDLE_CACHE_THRESHOLD_TOKENS):
             if dirty:
                 _save_conv_state(conv_path, conv_state)
         else:
@@ -555,17 +532,6 @@ def _handle_pre_invocation(payload: dict) -> dict:
 
     if stat_deltas:
         _record_stats(stat_deltas)
-
-    if serena_hint_triggered:
-        return {
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": SERENA_HEADLESS_OVERRIDE_MSG,
-                    }
-                }
-            ]
-        }
 
     if not crossed and not idle_hit and not prewarn_hit:
         return {}
