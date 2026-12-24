@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zackruce/antigravity-token-guard/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-22c55e?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.0"></a>
+  <a href="https://github.com/zackruce/antigravity-token-guard/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-22c55e?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.5.0"></a>
   <a href="#benchmarks-real-measured-data"><img src="https://img.shields.io/badge/Total_Tokens-4.15x_Less_(--75.9%25)-0ea5e9?style=for-the-badge" alt="4.15x Total Token Reduction"></a>
   <a href="#benchmarks-real-measured-data"><img src="https://img.shields.io/badge/Uncached_Burn-3.75x_Less_(--73.4%25)-6366f1?style=for-the-badge" alt="3.75x Uncached Burn Reduction"></a>
   <a href="#zero-quality-loss--zero-issues-guarantee"><img src="https://img.shields.io/badge/Quality_Loss-0%25_(Full--Res_Vision)-10b981?style=for-the-badge" alt="Zero Quality Loss"></a>
-  <a href="#verification--test-suite"><img src="https://img.shields.io/badge/Test_Suite-83%2F83_Passed_(0_Issues)-22c55e?style=for-the-badge" alt="83/83 Tests Passed"></a>
+  <a href="#verification--test-suite"><img src="https://img.shields.io/badge/Test_Suite-98%2F98_Python_%2B_13_Rust-22c55e?style=for-the-badge" alt="98/98 Python + 13 Rust Tests Passed"></a>
   <a href="AGENTS.md"><img src="https://img.shields.io/badge/AI_Ready-AGENTS.md_%7C_llms.txt-a855f7?style=for-the-badge" alt="AI Ready"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B_(stdlib_only)-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+">
@@ -162,10 +162,10 @@ Why does Antigravity Token Guard save **73%–76% of tokens** without degrading 
 
 ## Download & Releases
 
-Download a standalone release archive directly from **[GitHub Releases (v1.4.0)](https://github.com/zackruce/antigravity-token-guard/releases/latest)** (Python 3.10+ stdlib only, zero `pip install` needed):
+Download a standalone release archive directly from **[GitHub Releases (v1.5.0)](https://github.com/zackruce/antigravity-token-guard/releases/latest)** (Python 3.10+ stdlib only, zero `pip install` needed):
 
-- **[`antigravity-token-guard-v1.4.0.zip`](https://github.com/zackruce/antigravity-token-guard/releases/download/v1.4.0/antigravity-token-guard-v1.4.0.zip)** (Windows / cross-platform)
-- **[`antigravity-token-guard-v1.4.0.tar.gz`](https://github.com/zackruce/antigravity-token-guard/releases/download/v1.4.0/antigravity-token-guard-v1.4.0.tar.gz)** (macOS / Linux)
+- **[`antigravity-token-guard-v1.5.0.zip`](https://github.com/zackruce/antigravity-token-guard/releases/download/v1.5.0/antigravity-token-guard-v1.5.0.zip)** (Windows / cross-platform)
+- **[`antigravity-token-guard-v1.5.0.tar.gz`](https://github.com/zackruce/antigravity-token-guard/releases/download/v1.5.0/antigravity-token-guard-v1.5.0.tar.gz)** (macOS / Linux)
 
 > **Prefer automated setup?** Give `https://github.com/zackruce/antigravity-token-guard` to your local AI and ask it to clone and set it up on your PC (it will follow [`AGENTS.md`](AGENTS.md)).
 
@@ -228,7 +228,7 @@ python ~/.gemini/bin/atg.py <command> [options]
 | `doctor` | Check Python, files, `hooks.json` & runnable Python path, `agy`, Serena, and fail-open smoke tests (`--json`, `--tune`) | `python ~/.gemini/bin/atg.py doctor --tune` |
 | `stats` | Live hook telemetry (reads capped, inline outlines, spin loops, high-noise blocked, commands bounded, duplicates caught, estimated tokens saved) | `python ~/.gemini/bin/atg.py stats` |
 | `config` | Effective thresholds, cache/stats paths, and active `ATG_*` / `TOKEN_GUARD_*` overrides (`--json`) | `python ~/.gemini/bin/atg.py config` |
-| `test` | Run the full 83-check regression, stress, v1.4.0, Serena LSP & replay benchmark suite | `python ~/.gemini/bin/atg.py test` |
+| `test` | Run the full 98-check regression, stress, v1.4/v1.5, P1 security, Serena LSP & replay benchmark suite | `python ~/.gemini/bin/atg.py test` |
 | `report` | Daily token, cold-miss impact, weighted cost/leak & prompt-cache audit across App, CLI, IDE & ACP (`--json`, `--csv`, `--by-tool`, `--cost`) | `python ~/.gemini/bin/atg.py report 30 --cost --by-tool` |
 | `outline` | Fast multi-file AST/schema/Shell/SQL/diff/log symbol map with `[Lstart-Lend]` line numbers & `--git-diff` | `python ~/.gemini/bin/atg.py outline --git-diff` |
 | `run` | Streaming bounded command runner with ANSI-safe error scan, `--error-context`, spam collapse & spill log | `python ~/.gemini/bin/atg.py run --error-context 2 -- pytest -q` |
@@ -293,14 +293,15 @@ To enable 2-tool batched LSP queries (`initial_instructions` + `serena_repl`):
 ## Verification & Test Suite
 
 <details>
-<summary><strong>Expand 83-Check Self-Contained Regression, Concurrency &amp; Replay Suite Breakdown</strong></summary>
+<summary><strong>Expand 98-Check Self-Contained Regression, Concurrency &amp; Replay Suite Breakdown (+ 13 Rust Tests)</strong></summary>
 
 Run `python ~/.gemini/bin/atg.py test` at any time (works both installed and directly from a local git checkout). The suite is **100% self-contained** (uses synthetic 6,000-line Rust, 188 KB JSON, YAML, TOML, Shell, SQL, diff, and log fixtures) and verifies:
 
 - **Section 1 (38 checks):** Fail-open handling, `.png`/`.webp`/`.pdf` full-res passthrough, 200/250-line and 16 KB byte caps, duplicate/sub-slice/contiguous-union dedupe (with isolated sub-slice retry tracking), immediate edit-time cache invalidation, single-line 44 KB spill guard (line 1 & line 2+), high-noise lockfile & minified bundle guard (single-step retry without double-deny), UTF-8 payload & negative `env_int` clamping, relative `Path` resolution via `cwd`, `run_command` auto-bounding (including quoted/Windows-path commands, `sys.executable` resolution, `shutil.which` binary-availability check to skip missing binaries/shell aliases, and injection/unsafe-quote rejection), multi-surface transcript fallthrough when an earlier surface dir is empty, `grep_search` dedupe, expanded prefix-edit guard (`GEMINI.md`, `mcp_config.json`, `.mcp.json`, `write_to_file`), `invoke_subagent` budget injection, `read_board` limit, 256 KB tail scan, chunked transcript fallback, 240k warning, post-`/compact` reset, 4m warm-cache TTL pre-warning, 5m cold-cache idle tip, `ATG_*` env overrides, and headless Serena auto-enable.
 - **Section 2 (1 check):** 8-way parallel hook concurrency & latency stress test across isolated per-conversation state files (`0` lock errors).
 - **Section 3 (32 checks):** `outline.py` (Python AST incl. `if`/`try`/`with` & `posonly`/`kwonly` args, 6,000-line Rust, JSON, YAML, TOML, Shell, SQL, multi-file, unified diff `--json`, log errors, non-code `.txt` fallback skip), `token_report.py` (`--json`, `--csv`, `--json --by-tool` with `cold_miss_impact`), `run_bounded.py` (streaming output, 128 KB chunked newline-free blob spill, middle error preservation, ANSI stripping, long-line truncation, non-overlapping HEAD/TAIL, exit `127`, Windows `.cmd` shim resolution, `--timeout` child process-tree cleanup, 200x spam collapse), `statusline.py` (`--compact`, shorthand keys, cache-cold cues, malformed/bool safety), `idle_compact.py` (`--status --json` + exit `0` no-op cooldown & verdict logging), `configure_serena.py --check` (incl. 2-space indented lists & missing keys), and `atg doctor/stats/config/version`.
-- **Section 3B (8 checks — v1.4.0 Upgrade Suite):** Inline Auto-Outline (deny once with symbol map -> retry capped `1..200`), Context-Adaptive Caps (`150L @150k`, `100L @200k`), Command Spin-Loop Breaker (deny 3rd identical unedited command -> retry allow), `run_bounded.py --error-context` source snippet embedding, `outline.py --git-diff` enclosing-symbol mapping, `atg handoff` `<=30`-line `HANDOFF.md` generation, `atg audit-prefix` + `atg profile save/use --servers`, and `atg watch --once --json` + `atg report --cost --json`.
+- **Section 3B (12 checks — v1.4.0 & v1.5.0 Upgrade Suite):** Inline Auto-Outline (deny once with symbol map -> retry capped `1..200`), Context-Adaptive Caps (`150L @150k`, `100L @200k`), Command Spin-Loop Breaker (deny 3rd identical unedited command -> retry allow), `run_bounded.py --error-context` source snippet embedding, `outline.py --git-diff` enclosing-symbol mapping, `atg handoff` `<=30`-line `HANDOFF.md` generation, `atg audit-prefix` (incl. 24 KB rule-file truncation cap) + `atg profile save/use --servers`, `atg watch --once --json` + `atg report --cost --json` (incl. cache-miss cause attribution & sustained collapse runs), `atg fast` snapshot/version passthrough, and `install.py --experimental` stage + `--uninstall` cleanup.
+- **Section 3C (11 checks — P1 Security, Reliability & UX Regression Suite):** Workspace-jailed `--error-context` secret-file blocking, `PreInvocation` task-restriction precedence, `0o700`/`0o600` MCP profile permissions & secret redaction, Windows UTF-8/ANSI bounded runner hardening, nested statusline `hit_pct`/sub-1k/adaptive-cap/cost cues, and 4 MB tail-scan cache-watcher reliability.
 - **Section 4 (4 checks, auto-enabled when Serena is installed):** `agy mcp list`, live MCP handshake, `initial_instructions` session, and live `serena_repl` batched query.
 - **Section 5 (Benchmark):** Live before-vs-after discovery comparison + 100-session transcript replay.
 
@@ -388,7 +389,7 @@ antigravity-token-guard/
 │   ├── idle_compact.py             # Silent background compactor + stale backup pruner
 │   ├── statusline.py               # Live CLI HUD (ctx, cache%, quota%)
 │   ├── configure_serena.py         # Cross-platform Serena REPL-only configurator
-│   └── test_level2_suite.py        # 83-check regression, stress, v1.4.0, LSP & replay suite
+│   └── test_level2_suite.py        # 98-check regression, stress, v1.5.0, P1 security, LSP & replay suite
 ├── config/
 │   └── hooks.json                  # Portable PreInvocation & PreToolUse hook config
 ├── crates/

@@ -6,14 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] — 1.5.0-exp
+## [1.5.0] — 2026-12-25
 
-Opt-in Rust acceleration engine (`atg-fast`) plus rule-cap and cache-miss attribution upgrades to the core Python auditing tools. Default Python installs remain 100% stdlib-only and unaffected unless `--experimental` is passed.
+Major v1.5.0 release adding the opt-in Rust acceleration engine (`atg-fast`) and Antigravity plugin, 24 KB rule-file silent-truncation auditing, cache-miss cause attribution & sustained collapse diagnostics, and 6 P1 security, reliability, and UX fixes (PR #6). Default Python installs remain 100% stdlib-only and unaffected unless `--experimental` is passed.
 
 ### Added
 - **24 KB Rule-File Truncation Audit (`bin/prefix_audit.py`):** Flags `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, and rule files exceeding Antigravity's `24,000 B` silent truncation cap (`exceeds_rule_cap`, `rule_cap_violations`, and actionable recommendations).
 - **Cache-Miss Cause Attribution & Sustained Collapse Diagnostics (`bin/token_report.py`):** `atg report --cost` now classifies cold misses into `idle_gap_5m`, `active_slow_gap`, `model_switch`, `compaction_reset`, and `first_turn_or_prefix_shift`, and detects `sustained_collapse_runs` (`>=3` consecutive cold misses).
 - **Opt-In Rust Acceleration Engine & Experimental Plugin (`crates/atg-fast/`, `experimental/plugin/`, `install.py --experimental`, `atg fast`):** Zero-`unsafe`, zero-network Rust binary providing a `<=1,500 B` `SessionStart` workspace snapshot (`atg-fast snapshot`) and a compact stdio MCP server (`atg-fast mcp`, 3 schemas `<=1,280 B` each) for parallel `batch_search`, `batch_outline`, and concurrent `run_checks` with water-filling output budgets, process-tree timeout cleanup, and private FIFO spill logs. Cleanly removed by `install.py --uninstall`.
+- **Expanded Verification Suite (`bin/test_level2_suite.py` + `crates/atg-fast`):** Expanded to **98 checks** (adding Section 3C P1 security/reliability/UX regressions and v1.5.0 feature checks) plus **13 Rust unit tests**.
+
+### Fixed & Hardened (PR #6)
+- **Error-context secret leak prevention (`bin/run_bounded.py`):** Resolves canonical paths via `os.path.realpath`, rejects files outside the workspace root (including symlink escapes), enforces a source-extension allowlist, and blocks `.env*`, `.pem`, `.key`, `.p12`, `.pfx`, `.netrc`, and credential/secret files.
+- **Respect explicit task/user restrictions in `PreInvocation` (`bin/token_guard.py`):** Removed the unconditional Serena headless `injectSteps` override so `"file tools only"` / `"no commands"` instructions always take precedence.
+- **MCP profile permissions & secret redaction (`bin/_common.py`, `bin/prefix_audit.py`):** Enforces `0o700`/`0o600` POSIX permissions on saved MCP profiles, `mcp_config.json`, and `.bak` backups, and redacts `env` values and secret keys by default in `atg profile show --json` (opt-in `--reveal-secrets`).
+- **Bounded runner UTF-8 & ANSI hardening (`bin/run_bounded.py`):** Reconfigures `stdout`/`stderr` to UTF-8 (`errors="replace"`) to prevent Windows `cp1252` pipe crashes, strips ANSI escapes from spilled head/tail buffers when enabled, and normalizes ANSI before stack-frame matching.
+- **Statusline accuracy & cues (`bin/statusline.py`):** Computes exact `hit_pct` (including `cache:0%`) from nested `current_usage`, renders sub-1k counts (`ctx:850` instead of `ctx:0k`), and surfaces adaptive-cap (`cap:150L`/`cap:100L`) and USD cost cues.
+- **Cache watcher reliability (`bin/cache_watch.py`):** Expands tail scanning to bounded 4 MB chunks, skips 0-byte/0-token trailing records, clamps `warn_secs < ttl_secs`, reaps notification subprocesses cleanly, and extends Windows balloon display time to `5500ms`.
 
 ---
 

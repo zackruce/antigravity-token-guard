@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.4.x` (stable) | Yes |
-| `1.5.0-exp` (opt-in Rust `atg-fast`) | Experimental |
-| `< 1.4.0` | No (upgrade to latest `1.4.x`) |
+| `1.5.x` (stable) | Yes |
+| `1.5.x` (opt-in Rust `atg-fast`) | Experimental |
+| `< 1.5.0` | No (upgrade to latest `1.5.x`) |
 
 ## Security Architecture Summary
 

@@ -20,7 +20,7 @@ Prefer routing operations through the unified CLI:
 - `python bin/atg.py doctor [--json] [--tune]` - Verify installation health (21 core checks including `_common.py`, v1.4.0 modules, `PreToolUse` fail-open smoke test, runnable `hooks.json` Python path, and optional personalized tuning advice).
 - `python bin/atg.py stats [--json] [--reset]` - Inspect live hook telemetry (reads capped, inline outlines served, spin loops caught, high-noise reads blocked, commands bounded, duplicate searches/reads, TTL pre-warns, estimated tokens saved).
 - `python bin/atg.py config [--json]` - Show effective thresholds, cache/stats paths, and active `ATG_*` / `TOKEN_GUARD_*` overrides.
-- `python bin/atg.py test` - Run the full 83-check regression, 8-way concurrency stress, v1.4.0 upgrade, live Serena LSP probe, and real transcript replay suite (works directly from a local checkout).
+- `python bin/atg.py test` - Run the full 98-check regression, 8-way concurrency stress, v1.4/v1.5 upgrade, P1 security, live Serena LSP probe, and real transcript replay suite (works directly from a local checkout).
 - `python bin/atg.py report [days] [--by-tool] [--cost] [--top N] [--surface App|CLI|IDE|ACP] [--json|--csv]` - Audit daily token usage, cache hit rate, cold-miss impact estimator, weighted burn & leaks, and top tool payloads (`--json --by-tool` / `--json --cost` return structured `days`, `summary`, `cold_miss_impact`, `weighted_burn`, `leaks`, `tools`).
 - `python bin/atg.py outline <file...> [--git-diff] [--filter <substr>] [--max <N>] [--json]` - Emit compact `[Lstart-Lend]` maps (or git-diff enclosing symbols) for Python, Rust, TS/JS, Go, C/C++, C#, Java, Kotlin, Shell/PowerShell, SQL, JSON, JSONL, YAML, TOML, Markdown, unified diffs, and logs.
 - `python bin/atg.py run [--head N] [--tail N] [--error-context N] [--timeout S] [--no-ansi-strip] -- <cmd...>` - Execute noisy build/test commands with streaming low-RAM capture, ANSI-safe spam collapsing, middle-error preservation, source snippets, spill logs, and exact exit-code propagation.
@@ -30,7 +30,8 @@ Prefer routing operations through the unified CLI:
 - `python bin/atg.py compact [--dry-run] [--status [--json]] [--timeout 300] [--cooldown-hours 24] [--prune-backups-days 7]` - Silent locked background compaction for Antigravity CLI threads (`antigravity-cli`) via `agy conversations compact` with per-conversation cooldowns and backup telemetry (GUI App chats use `/compact` on the UI tip).
 - `python bin/atg.py serena [--trust "<glob>"] [--dry-run] [--check]` - Configure or drift-check `~/.serena/serena_config.yml` for REPL-only mode.
 - `python bin/atg.py statusline [--compact]` - Live CLI statusline formatter (supports native nested JSON, flat shorthand keys, and optional `idle_seconds` cache TTL cues).
-- `python bin/atg.py version` - Print current semver (`v1.4.0`).
+- `python bin/atg.py fast <subcmd>` - Pass through to the opt-in Rust `atg-fast` binary (`snapshot`, `mcp`, `search`, `outline`, `checks`, `version`).
+- `python bin/atg.py version` - Print current semver (`v1.5.0`).
 
 ## Component Map
 
@@ -47,8 +48,9 @@ Prefer routing operations through the unified CLI:
 | `bin/idle_compact.py` | Silent locked background compactor with 24h per-conversation cooldowns + stale `conversations_precompact` backup pruner. |
 | `bin/statusline.py` | Live CLI statusline formatter (`ctx`, `cache%`, `/compact` nudges, cache TTL/cold cues, `quota%`). |
 | `bin/configure_serena.py` | Portable indentation-aware Serena MCP configurator (`repl_only_mode: true`, headless dashboard off). |
-| `bin/test_level2_suite.py` | Self-contained synthetic + live verification suite (83 checks, resolves scripts from `__file__`). |
-| `CHANGELOG.md` / `SECURITY.md` | Full Keep-a-Changelog release history (`v1.0.0` -> `v1.4.0`) and local-only security policy. |
+| `bin/test_level2_suite.py` | Self-contained synthetic + live verification suite (98 checks, resolves scripts from `__file__`). |
+| `crates/atg-fast/` / `experimental/plugin/` | Opt-in zero-`unsafe`, zero-network Rust acceleration engine (`SessionStart` snapshot + batched stdio MCP) and Antigravity plugin (`install.py --experimental`). |
+| `CHANGELOG.md` / `SECURITY.md` | Full Keep-a-Changelog release history (`v1.0.0` -> `v1.5.0`) and local-only security policy. |
 | `.github/workflows/ci.yml` | Cross-platform GitHub Actions CI matrix (Ubuntu, macOS, Windows x Python 3.10/3.12). |
 | `config/hooks.json` | Portable hook registration for `PreInvocation` and `PreToolUse`. |
 | `GEMINI.md` | Compact global Antigravity system ruleset. |

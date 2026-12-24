@@ -1,6 +1,6 @@
 {
   "name": "atg-fast",
-  "version": "1.5.0-exp.1",
+  "version": "1.5.0",
   "description": "Experimental Rust acceleration layer for Antigravity Token Guard (SessionStart snapshot + batched search, outline, and concurrent checks MCP).",
   "author": {
     "name": "zackruce"

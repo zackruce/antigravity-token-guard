@@ -6,7 +6,7 @@
 - [README](README.md): Architecture, clear explanation of cache protection (no AFK pings), real measured benchmarks (100 sessions / 4,308 steps), installation, CLI reference, `ATG_*` configuration, and FAQ.
 - [AGENTS.md](AGENTS.md): Dedicated operational guide and invariants for AI coding agents.
 - [GEMINI.md](GEMINI.md): Global Antigravity token-efficiency system ruleset.
-- [Unified CLI](bin/atg.py): Single entrypoint (`doctor [--tune]`, `stats`, `config`, `test`, `report [--cost]`, `outline [--git-diff]`, `run [--error-context]`, `handoff`, `audit-prefix`, `profile`, `watch`, `compact`, `serena`, `statusline`, `guard`, `version`).
+- [Unified CLI](bin/atg.py): Single entrypoint (`doctor [--tune]`, `stats`, `config`, `test`, `report [--cost]`, `outline [--git-diff]`, `run [--error-context]`, `handoff`, `audit-prefix`, `profile`, `watch`, `compact`, `serena`, `statusline`, `guard`, `fast`, `version`).
 - [Shared Primitives](bin/_common.py): Shared stdlib-only helpers (`gemini_root`, `env_int`, `env_bool`, ownership-safe `FileLock`, atomic file writes).
 - [Hook Engine](bin/token_guard.py): Fail-open `PreInvocation` & `PreToolUse` hook with isolated per-conversation state, Inline Auto-Outline (`>=350L @>=25k` ctx), Context-Adaptive Read Caps (`150L @>=120k`, `100L @>=180k`), Command Spin-Loop Breaker, high-noise lockfile/minified guard, 200/250-line & 16 KB byte caps, line-2+ spill guard, exact/sub-slice/contiguous-union read dedupe, `run_command` auto-bounding, `grep_search`/`find_by_name` dedupe, immediate edit-time cache invalidation, expanded prefix-edit cache guard (`GEMINI.md`, `hooks.json`, `mcp_config.json`, `.mcp.json`, skills/rules), 4m warm-cache TTL pre-warnings, and 0-token UI tips.
 - [AST & Schema Outliner](bin/outline.py): Zero-dependency `[Lstart-Lend]` outliner for Python, Rust, TS/JS, Go, C/C++, C#, Java, Kotlin, Shell/PowerShell, SQL, JSON, JSONL, YAML, TOML, Markdown, unified diffs, and logs, with multi-file, `--git-diff` enclosing-symbol mapping, & `--json` support (15.7x-725.8x smaller than raw reads).
@@ -19,8 +19,9 @@
 - [CLI Statusline](bin/statusline.py): Live context, prompt-cache hit %, `/compact` nudge, optional `idle_seconds` cache TTL/cold cues, and quota HUD (nested + flat shorthand JSON, `--compact` mode).
 - [Serena Configurator](bin/configure_serena.py): Portable indentation-aware Serena LSP REPL-only configurator (`2` tools instead of `~25`) with `--check` drift detection.
 - [Cross-Platform Installer](install.py): Non-destructive installer & `--uninstall` cleaner for Windows (`install.ps1`), macOS, and Linux (`install.sh`) with absolute interpreter + hook paths, scheduled task cleanup, and timestamped `.bak.<ts>` backups.
-- [Test & Benchmark Suite](bin/test_level2_suite.py): Self-contained 83-check regression, 8-way concurrency stress, v1.4.0 upgrade suite, live Serena MCP probe, and transcript replay suite.
-- [Changelog](CHANGELOG.md) & [Security Policy](SECURITY.md): Full version history (`v1.0.0` -> `v1.4.0`) and local-only security architecture.
+- [Opt-In Rust Engine](crates/atg-fast/) & [Experimental Plugin](experimental/plugin/): Zero-`unsafe`, zero-network Rust `atg-fast` binary (`SessionStart` `<=1,500 B` workspace snapshot + 3-tool stdio MCP server for `batch_search`, `batch_outline`, `run_checks`), installed via `install.py --experimental`.
+- [Test & Benchmark Suite](bin/test_level2_suite.py): Self-contained 98-check regression, 8-way concurrency stress, v1.4/v1.5 upgrade suite, P1 security regressions, live Serena MCP probe, and transcript replay suite (+ 13 Rust unit tests).
+- [Changelog](CHANGELOG.md) & [Security Policy](SECURITY.md): Full version history (`v1.0.0` -> `v1.5.0`) and local-only security architecture.
 - [Cross-Platform CI](.github/workflows/ci.yml): GitHub Actions matrix testing isolated install, doctor, config, stats, full suite, and clean uninstall on Ubuntu, macOS, and Windows.
 
 ## Measured Results (Production Replay & Benchmarks)
