@@ -197,6 +197,9 @@ python install.py
 # Also configure Serena LSP REPL (~/.serena/serena_config.yml) and register background idle compaction
 python install.py --configure-serena --schedule
 
+# Opt-in experimental Rust engine (`atg-fast` binary + staged Antigravity plugin; requires Rust/cargo)
+python install.py --experimental
+
 # Dry-run or test into an isolated directory
 python install.py --target /tmp/test-gemini-home
 
@@ -236,6 +239,7 @@ python ~/.gemini/bin/atg.py <command> [options]
 | `compact` | Silent locked idle conversation compactor + 24h cooldowns + 7d backup pruner (`--status [--json]`) | `python ~/.gemini/bin/atg.py compact --status` |
 | `serena` | Configure `~/.serena/serena_config.yml` for REPL-only mode (`--dry-run`, `--check`) | `python ~/.gemini/bin/atg.py serena --check` |
 | `statusline` | Render the live CLI statusline from stdin JSON (`--compact`, optional `idle_seconds` TTL cue) | `echo '{"context_tokens":100000,"idle_seconds":270}' \| python ~/.gemini/bin/atg.py statusline --compact` |
+| `fast` | Pass-through to the opt-in Rust engine (`snapshot`, `mcp`, `search`, `outline`, `checks`, `version`) | `python ~/.gemini/bin/atg.py fast snapshot --raw` |
 
 ---
 
@@ -387,6 +391,10 @@ antigravity-token-guard/
 │   └── test_level2_suite.py        # 83-check regression, stress, v1.4.0, LSP & replay suite
 ├── config/
 │   └── hooks.json                  # Portable PreInvocation & PreToolUse hook config
+├── crates/
+│   └── atg-fast/                   # Opt-in Rust acceleration engine (SessionStart snapshot + stdio MCP)
+├── experimental/
+│   └── plugin/                     # Experimental Antigravity plugin manifest, hooks, rules & MCP config
 └── examples/
     └── mcp_config.serena.json      # Example Serena MCP server config
 ```

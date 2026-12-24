@@ -1,0 +1,11 @@
+{
+  "name": "atg-fast",
+  "version": "1.5.0-exp.1",
+  "description": "Experimental Rust acceleration layer for Antigravity Token Guard (SessionStart snapshot + batched search, outline, and concurrent checks MCP).",
+  "author": {
+    "name": "zackruce"
+  },
+  "repository": "https://github.com/zackruce/antigravity-token-guard",
+  "license": "MIT",
+  "logo": "assets/logo.svg"
+}

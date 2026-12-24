@@ -1,0 +1,11 @@
+{
+  "atg-fast": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "atg-fast snapshot",
+        "timeout": 5
+      }
+    ]
+  }
+}

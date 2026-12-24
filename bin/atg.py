@@ -35,6 +35,44 @@ def _gemini_root() -> str:
     return gemini_root()
 
 
+def _find_atg_fast_bin() -> str | None:
+    env_bin = (os.environ.get("ATG_FAST_BIN") or "").strip()
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    names = ("atg-fast.exe", "atg-fast") if os.name == "nt" else ("atg-fast", "atg-fast.exe")
+    repo_root = os.path.dirname(SCRIPT_DIR)
+    search_dirs = (
+        os.path.join(_gemini_root(), "bin"),
+        os.path.join(repo_root, "crates", "atg-fast", "target", "release"),
+        os.path.join(repo_root, "crates", "atg-fast", "target", "debug"),
+    )
+    for base in search_dirs:
+        for name in names:
+            cand = os.path.join(base, name)
+            if os.path.isfile(cand):
+                return cand
+    for name in names:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return None
+
+
+def _cmd_fast(argv: list[str]) -> int:
+    exe = _find_atg_fast_bin()
+    if not exe:
+        print(
+            "atg-fast binary not found. Install it with:\n"
+            "  python install.py --experimental\n"
+            "or build from source:\n"
+            "  cargo build --release --manifest-path crates/atg-fast/Cargo.toml",
+            file=sys.stderr,
+        )
+        return 1
+    proc = subprocess.run([exe] + argv)
+    return int(proc.returncode)
+
+
 def _extract_hook_python(hooks_dict: dict) -> str:
     tg = hooks_dict.get("token-guard") or {}
     for entry in tg.get("PreInvocation", []):
@@ -116,6 +154,9 @@ def _cmd_doctor(argv: list[str]) -> int:
 
     serena_cfg = os.path.expanduser("~/.serena/serena_config.yml")
     checks.append(("Serena config (~/.serena/serena_config.yml)", os.path.isfile(serena_cfg), "present" if os.path.isfile(serena_cfg) else "not initialized"))
+
+    fast_path = _find_atg_fast_bin()
+    checks.append(("atg-fast Rust accelerator (optional)", bool(fast_path), fast_path if fast_path else "not installed (opt-in: install.py --experimental)"))
 
     tg_path = os.path.join(g_root, "bin", "token_guard.py")
     if os.path.isfile(tg_path):
@@ -391,6 +432,7 @@ def _print_help() -> None:
         "  serena        Tune ~/.serena/serena_config.yml for Level 2 operation (--dry-run, --check)\n"
         "  statusline    Antigravity CLI live statusLine formatter (stdin JSON, --compact)\n"
         "  guard         PreInvocation / PreToolUse hook entrypoint (reads JSON from stdin)\n"
+        "  fast          Pass-through to optional Rust acceleration engine (atg-fast mcp|snapshot|search|outline|checks)\n"
         "  version       Print version information\n"
     )
 
@@ -417,6 +459,9 @@ def main() -> int:
     if cmd == "profile":
         import prefix_audit as pa
         return pa.cmd_profile(sys.argv[2:])
+
+    if cmd == "fast":
+        return _cmd_fast(sys.argv[2:])
 
     sub_argv = [f"atg {cmd}"] + sys.argv[2:]
     module_map = {

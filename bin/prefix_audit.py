@@ -25,6 +25,7 @@ from _common import SURFACE_DIRS, atomic_write_json, gemini_root
 # Heuristic average schema tokens per MCP server when live introspection isn't running.
 KNOWN_MCP_SCHEMA_EST = {
     "serena": 1160,  # REPL mode (2 tools)
+    "atg-fast": 600,  # 3 compact Rust schemas (<=1280B each)
     "fxckmcp": 3200,
     "github": 6500,
     "playwright": 5500,
@@ -35,6 +36,7 @@ KNOWN_MCP_SCHEMA_EST = {
     "fetch": 600,
 }
 DEFAULT_MCP_SCHEMA_EST = 2800
+RULE_TRUNCATION_CAP_BYTES = 24_000
 
 VOLATILE_PATTERNS = (
     (re.compile(r"\b20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}"), "embedded timestamp (risk of frequent edits breaking cache)"),
@@ -54,6 +56,11 @@ def _read_text_stats(path: str) -> dict | None:
     lines = text.splitlines()
     est_tokens = max(1, (nbytes + 3) // 4) if nbytes else 0
     warnings: list[str] = []
+    exceeds_rule_cap = nbytes > RULE_TRUNCATION_CAP_BYTES
+    if exceeds_rule_cap:
+        warnings.append(
+            f"exceeds {RULE_TRUNCATION_CAP_BYTES:,d}B Antigravity rule truncation cap ({nbytes:,d}B)"
+        )
     for pat, msg in VOLATILE_PATTERNS:
         if pat.search(text):
             warnings.append(msg)
@@ -62,6 +69,7 @@ def _read_text_stats(path: str) -> dict | None:
         "lines": len(lines),
         "bytes": nbytes,
         "est_tokens": est_tokens,
+        "exceeds_rule_cap": exceeds_rule_cap,
         "warnings": warnings,
     }
 
@@ -149,13 +157,18 @@ def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
         mcp_servers.extend(_collect_mcp_servers(mp))
 
     file_tokens = sum(it["est_tokens"] for it in file_items)
+    rule_cap_violations = sum(1 for it in file_items if it.get("exceeds_rule_cap"))
     enabled_mcp = [m for m in mcp_servers if not m["disabled"]]
     mcp_tokens = sum(m["est_schema_tokens"] for m in enabled_mcp)
     total_prefix_tokens = file_tokens + mcp_tokens
 
     recommendations: list[str] = []
     for it in file_items:
-        if it["kind"] in ("global_gemini_md", "workspace_gemini_md") and it["est_tokens"] > 800:
+        if it.get("exceeds_rule_cap"):
+            recommendations.append(
+                f"Split or trim {os.path.basename(it['path'])} ({it['bytes']:,d}B > {RULE_TRUNCATION_CAP_BYTES:,d}B cap) so Antigravity does not silently truncate rule instructions."
+            )
+        elif it["kind"] in ("global_gemini_md", "workspace_gemini_md") and it["est_tokens"] > 800:
             recommendations.append(
                 f"Trim {os.path.basename(it['path'])} ({it['est_tokens']:,d} est. tok > 800) to reduce per-turn prefix tax."
             )
@@ -182,6 +195,8 @@ def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
         "totals": {
             "file_count": len(file_items),
             "file_est_tokens": file_tokens,
+            "rule_cap_violations": rule_cap_violations,
+            "rule_cap_bytes": RULE_TRUNCATION_CAP_BYTES,
             "enabled_mcp_count": len(enabled_mcp),
             "mcp_est_tokens": mcp_tokens,
             "total_prefix_est_tokens": total_prefix_tokens,

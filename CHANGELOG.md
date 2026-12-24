@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased] — 1.5.0-exp
+
+Opt-in Rust acceleration engine (`atg-fast`) plus rule-cap and cache-miss attribution upgrades to the core Python auditing tools. Default Python installs remain 100% stdlib-only and unaffected unless `--experimental` is passed.
+
+### Added
+- **24 KB Rule-File Truncation Audit (`bin/prefix_audit.py`):** Flags `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, and rule files exceeding Antigravity's `24,000 B` silent truncation cap (`exceeds_rule_cap`, `rule_cap_violations`, and actionable recommendations).
+- **Cache-Miss Cause Attribution & Sustained Collapse Diagnostics (`bin/token_report.py`):** `atg report --cost` now classifies cold misses into `idle_gap_5m`, `active_slow_gap`, `model_switch`, `compaction_reset`, and `first_turn_or_prefix_shift`, and detects `sustained_collapse_runs` (`>=3` consecutive cold misses).
+- **Opt-In Rust Acceleration Engine & Experimental Plugin (`crates/atg-fast/`, `experimental/plugin/`, `install.py --experimental`, `atg fast`):** Zero-`unsafe`, zero-network Rust binary providing a `<=1,500 B` `SessionStart` workspace snapshot (`atg-fast snapshot`) and a compact stdio MCP server (`atg-fast mcp`, 3 schemas `<=1,280 B` each) for parallel `batch_search`, `batch_outline`, and concurrent `run_checks` with water-filling output budgets, process-tree timeout cleanup, and private FIFO spill logs. Cleanly removed by `install.py --uninstall`.
+
+---
+
 ## [1.4.0] — 2026-12-21
 
 Major v1.4.0 feature release adding in-hook Inline Auto-Outline, context-adaptive read caps, spin-loop detection, `--error-context` source snippets, `--git-diff` symbol mapping, zero-LLM-token session handoffs, static prefix & MCP profile auditing, prompt-cache TTL desktop alerts, and cost-weighted burn telemetry.

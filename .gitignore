@@ -26,6 +26,10 @@ conversations/
 conversations_precompact/
 brain/
 
+# Rust build artifacts
+target/
+crates/*/target/
+
 # Secrets & OS clutter
 .env
 .env.*

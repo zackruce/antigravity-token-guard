@@ -65,6 +65,43 @@ def _day_from_mtime(path: str) -> str:
         return "unknown"
 
 
+def _parse_iso_ts(raw) -> float | None:
+    if not isinstance(raw, str) or len(raw) < 19:
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _classify_cold_miss(
+    *,
+    prev_ts: float | None,
+    cur_ts: float | None,
+    prev_model: str,
+    cur_model: str,
+    prev_ctx: int,
+    cur_ctx: int,
+) -> str:
+    if prev_model and cur_model and cur_model != prev_model:
+        return "model_switch"
+    if prev_ctx > 0 and cur_ctx < int(prev_ctx * 0.65):
+        return "compaction_reset"
+    if prev_ts is not None and cur_ts is not None:
+        gap_s = cur_ts - prev_ts
+        if gap_s >= 300.0:
+            return "idle_gap_5m"
+        if gap_s >= 60.0:
+            return "active_slow_gap"
+    return "first_turn_or_prefix_shift"
+
+
 def _iter_conversation_transcripts(root: str, cutoff_mtime: float):
     """Yield (conversation_id, list_of_jsonl_paths) for each active conversation under brain root."""
     if not os.path.isdir(root):
@@ -135,6 +172,19 @@ def collect(
         }
     )
     global_tool_chars: Counter = Counter()
+    cold_causes: dict[str, dict[str, int]] = {
+        "idle_gap_5m": {"count": 0, "tokens": 0},
+        "active_slow_gap": {"count": 0, "tokens": 0},
+        "model_switch": {"count": 0, "tokens": 0},
+        "compaction_reset": {"count": 0, "tokens": 0},
+        "first_turn_or_prefix_shift": {"count": 0, "tokens": 0},
+    }
+    collapse_runs = 0
+    collapse_max_streak = 0
+    collapse_steps = 0
+    collapse_tokens = 0
+    day_cold_events: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
+    day_collapse_meta: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
 
     active_surfaces = [
         (s, r) for s, r in SURFACES
@@ -145,6 +195,12 @@ def collect(
         for cid, paths in _iter_conversation_transcripts(root, cutoff_mtime):
             last_tool = ""
             last_day = _day_from_mtime(paths[0]) if paths else "unknown"
+            prev_ts: float | None = None
+            prev_model = ""
+            prev_ctx = 0
+            streak_len = 0
+            streak_tokens = 0
+            streak_day = last_day
             for path in paths:
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -196,6 +252,8 @@ def collect(
                             except (TypeError, ValueError):
                                 continue
                             ctx = in_t + ca_t
+                            cur_ts = _parse_iso_ts(created_raw)
+                            cur_model = str(d.get("model") or "")
 
                             b = by_day_surface[(day, surface)]
                             b["convs"].add(cid)
@@ -206,12 +264,47 @@ def collect(
                             if ca_t == 0 and in_t > 30_000:
                                 b["cold_miss"] += 1
                                 b["cold_tokens"] += in_t
+                                cause = _classify_cold_miss(
+                                    prev_ts=prev_ts,
+                                    cur_ts=cur_ts,
+                                    prev_model=prev_model,
+                                    cur_model=cur_model,
+                                    prev_ctx=prev_ctx,
+                                    cur_ctx=ctx,
+                                )
+                                day_cold_events[(day, surface)].append((cause, in_t))
+                                streak_len += 1
+                                streak_tokens += in_t
+                                streak_day = day
+                            else:
+                                if streak_len >= 3:
+                                    day_collapse_meta[(streak_day, surface)].append((streak_len, streak_tokens))
+                                streak_len = 0
+                                streak_tokens = 0
                             if ctx >= 160_000:
                                 b["hi160"] += 1
+
+                            if cur_ts is not None:
+                                prev_ts = cur_ts
+                            if cur_model:
+                                prev_model = cur_model
+                            prev_ctx = ctx
                 except OSError:
                     continue
+            if streak_len >= 3:
+                day_collapse_meta[(streak_day, surface)].append((streak_len, streak_tokens))
 
     all_days = sorted({day for day, _ in by_day_surface.keys() if day != "unknown"}, reverse=True)[:days]
+    kept_keys = {(day, surface) for day in all_days for surface, _ in active_surfaces}
+    for key in kept_keys:
+        for cause, tok in day_cold_events.get(key, ()):
+            cold_causes[cause]["count"] += 1
+            cold_causes[cause]["tokens"] += tok
+        for slen, stok in day_collapse_meta.get(key, ()):
+            collapse_runs += 1
+            collapse_max_streak = max(collapse_max_streak, slen)
+            collapse_steps += slen
+            collapse_tokens += stok
 
     rows = []
     for day in all_days:
@@ -259,9 +352,33 @@ def collect(
     w_cached = round(tot_ca * w_ca)
     w_output = round(tot_out * w_out)
     w_total = w_uncached + w_cached + w_output
+
+    causes_payload = {
+        cause: {
+            "count": info["count"],
+            "tokens": info["tokens"],
+            "pct_of_cold_tokens": round((info["tokens"] / tot_cold_tok * 100.0), 1) if tot_cold_tok else 0.0,
+        }
+        for cause, info in cold_causes.items()
+    }
+    cache_miss_attribution = {
+        "causes": causes_payload,
+        "sustained_collapse_runs": {
+            "runs": collapse_runs,
+            "max_streak": collapse_max_streak,
+            "steps": collapse_steps,
+            "tokens": collapse_tokens,
+        },
+    }
+
     leaks: list[dict] = []
     if tot_cold > 0 and cold_share_pct >= 20.0:
         leaks.append({"kind": "cold_misses", "severity": "high" if cold_share_pct >= 40.0 else "medium", "detail": f"{tot_cold} cold misses = {cold_share_pct:.1f}% of uncached burn ({tot_cold_tok:,d} tok); use `atg watch --notify` or `atg handoff`."})
+    if collapse_runs > 0:
+        leaks.append({"kind": "sustained_cache_collapse", "severity": "high", "detail": f"{collapse_runs} sustained cache-collapse streak(s) (>=3 consecutive cold misses, max {collapse_max_streak}, {collapse_tokens:,d} tok); check mid-thread prefix edits or MCP drift."})
+    if cold_causes["model_switch"]["count"] > 0:
+        ms = cold_causes["model_switch"]
+        leaks.append({"kind": "model_switch_misses", "severity": "medium", "detail": f"{ms['count']} cold miss(es) caused by mid-thread model switches ({ms['tokens']:,d} tok)."})
     if tot_steps > 0 and (tot_hi_steps / tot_steps * 100.0) >= 15.0:
         leaks.append({"kind": "high_context", "severity": "high", "detail": f"{tot_hi_steps/tot_steps*100:.1f}% of steps ran at >=160k ctx; compact earlier or enable adaptive caps."})
     for tool_name, chars in global_tool_chars.most_common(3):
@@ -302,6 +419,7 @@ def collect(
                             "pct_of_uncached_burn": cold_share_pct,
                             "est_savings_at_50k_ctx": est_cold_savings,
                         },
+                        "cache_miss_attribution": cache_miss_attribution,
                         "weighted_burn": {"weights": {"uncached": w_in, "cached": w_ca, "output": w_out}, "uncached_weighted": w_uncached, "cached_weighted": w_cached, "output_weighted": w_output, "total_weighted": w_total},
                         "leaks": leaks,
                         "tools": tools_payload,
@@ -370,6 +488,16 @@ def collect(
         pct_ca = (w_cached / w_total * 100.0) if w_total else 0.0
         pct_out = (w_output / w_total * 100.0) if w_total else 0.0
         print(f"WEIGHTED QUOTA BURN (w={w_in:g}/{w_ca:g}/{w_out:g}): total={w_total:,d} eq-tok | uncached={pct_in:.1f}% | cached={pct_ca:.1f}% | output={pct_out:.1f}%")
+        if tot_cold > 0:
+            print("CACHE-MISS CAUSE ATTRIBUTION:")
+            for cause, info in sorted(causes_payload.items(), key=lambda kv: kv[1]["tokens"], reverse=True):
+                if info["count"] > 0:
+                    print(f"  {cause:28s} {info['count']:4d} misses | {info['tokens']:10,d} tok ({info['pct_of_cold_tokens']:5.1f}%)")
+            if collapse_runs > 0:
+                print(
+                    f"  sustained_collapse_runs      {collapse_runs:4d} runs   | max_streak={collapse_max_streak}, "
+                    f"{collapse_steps} steps ({collapse_tokens:,d} tok)"
+                )
         if leaks:
             print("TOP LEAK DIAGNOSTICS:")
             for lk in leaks[:5]:

@@ -82,3 +82,63 @@ jobs:
               assert not os.path.isfile(os.path.join(tmp, "bin", "_common.py"))
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
+
+  rust-experimental:
+    name: Rust atg-fast / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests (atg-fast)
+        run: cargo test --manifest-path crates/atg-fast/Cargo.toml
+
+      - name: Build release binary & verify --experimental install + uninstall
+        shell: python
+        run: |
+          import json, os, shutil, subprocess, sys, tempfile
+
+          subprocess.run(
+              ["cargo", "build", "--release", "--manifest-path", "crates/atg-fast/Cargo.toml"],
+              check=True,
+          )
+          tmp = tempfile.mkdtemp(prefix="atg_exp_ci_")
+          try:
+              subprocess.run(
+                  [sys.executable, "install.py", "--target", tmp, "--experimental", "--no-statusline"],
+                  check=True,
+              )
+              env = os.environ.copy()
+              env["GEMINI_HOME"] = tmp
+              atg = os.path.join(tmp, "bin", "atg.py")
+
+              doc = json.loads(subprocess.check_output([sys.executable, atg, "doctor", "--json"], env=env))
+              assert doc["healthy"] and doc["failures"] == 0, doc
+              ver = subprocess.check_output([sys.executable, atg, "fast", "version"], env=env).decode("utf-8")
+              assert "atg-fast" in ver, ver
+              snap = subprocess.check_output([sys.executable, atg, "fast", "snapshot", "--raw"], env=env).decode("utf-8")
+              assert "[atg-fast snapshot:" in snap and len(snap.encode("utf-8")) <= 1500, snap
+
+              bin_name = "atg-fast.exe" if os.name == "nt" else "atg-fast"
+              inst_bin = os.path.join(tmp, "bin", bin_name)
+              inst_plug = os.path.join(tmp, "experimental", "atg-fast-plugin")
+              assert os.path.isfile(inst_bin), inst_bin
+              assert os.path.isfile(os.path.join(inst_plug, "hooks.json")), inst_plug
+
+              subprocess.run([sys.executable, "install.py", "--target", tmp, "--uninstall"], check=True)
+              assert not os.path.exists(inst_bin), inst_bin
+              assert not os.path.exists(inst_plug), inst_plug
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)

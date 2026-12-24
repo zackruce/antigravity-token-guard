@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fast": {
+      "command": "atg-fast",
+      "args": ["mcp"]
+    }
+  }
+}

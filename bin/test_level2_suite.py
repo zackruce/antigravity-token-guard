@@ -1594,6 +1594,94 @@ def test_v140_features(tmp_dir: str) -> None:
         pass
     check("v1.4.0 watch --once --json & report --cost --json return valid telemetry", w_ok and rc_ok)
 
+    # v1.5.0-exp: prefix_audit.py 24,000B rule-file cap warning
+    ws_cap = os.path.join(tmp_dir, "ws_rule_cap")
+    os.makedirs(ws_cap, exist_ok=True)
+    open(os.path.join(ws_cap, "AGENTS.md"), "w", encoding="utf-8").write("# Huge Rule\n" + ("a" * 24_500))
+    p_cap = subprocess.run([sys.executable, atg_py, "audit-prefix", "--workspace", ws_cap, "--json"], env=env_m, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    cap_ok = False
+    try:
+        cap_obj = json.loads(p_cap.stdout.decode("utf-8"))
+        cap_ok = (
+            cap_obj.get("totals", {}).get("rule_cap_violations", 0) >= 1
+            and any(f.get("exceeds_rule_cap") for f in cap_obj.get("files", []))
+            and any("24,000B" in r for r in cap_obj.get("recommendations", []))
+        )
+    except Exception:
+        pass
+    check("v1.5.0-exp prefix_audit warns when rule file exceeds 24,000B cap", p_cap.returncode == 0 and cap_ok)
+
+    # v1.5.0-exp: token_report.py --cost cache-miss cause attribution & sustained collapse runs
+    attr_home = os.path.join(tmp_dir, "attr_gemini_home")
+    attr_logs = os.path.join(attr_home, "antigravity", "brain", "conv-attr-1", ".system_generated", "logs")
+    os.makedirs(attr_logs, exist_ok=True)
+    now_dt = datetime.now(timezone.utc)
+    def _iso(offset_s: int) -> str:
+        return (now_dt - timedelta(seconds=offset_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    attr_records = [
+        # Baseline warm step
+        {"input_tokens": 5000, "cache_read_tokens": 95000, "output_tokens": 400, "model": "gemini-3-pro", "created_at": _iso(1200)},
+        # 1) idle_gap_5m (+360s) -> streak 1
+        {"input_tokens": 100000, "cache_read_tokens": 0, "output_tokens": 400, "model": "gemini-3-pro", "created_at": _iso(840)},
+        # 2) active_slow_gap (+120s) -> streak 2
+        {"input_tokens": 105000, "cache_read_tokens": 0, "output_tokens": 400, "model": "gemini-3-pro", "created_at": _iso(720)},
+        # 3) model_switch (+15s, model changed) -> streak 3 (sustained collapse run!)
+        {"input_tokens": 108000, "cache_read_tokens": 0, "output_tokens": 400, "model": "claude-sonnet", "created_at": _iso(705)},
+        # Warm recovery step
+        {"input_tokens": 3000, "cache_read_tokens": 108000, "output_tokens": 300, "model": "claude-sonnet", "created_at": _iso(690)},
+        # 4) compaction_reset (ctx drops from 111k to 40k)
+        {"input_tokens": 40000, "cache_read_tokens": 0, "output_tokens": 300, "model": "claude-sonnet", "created_at": _iso(670)},
+    ]
+    with open(os.path.join(attr_logs, "transcript_full.jsonl"), "w", encoding="utf-8") as fh:
+        for rec in attr_records:
+            fh.write(json.dumps(rec) + "\n")
+    env_attr = dict(os.environ, GEMINI_HOME=attr_home)
+    p_attr = subprocess.run([sys.executable, atg_py, "report", "7", "--cost", "--json"], env=env_attr, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    attr_ok = False
+    try:
+        ad = json.loads(p_attr.stdout.decode("utf-8"))
+        cma = ad.get("cache_miss_attribution") or {}
+        causes = cma.get("causes") or {}
+        runs = cma.get("sustained_collapse_runs") or {}
+        attr_ok = (
+            causes.get("idle_gap_5m", {}).get("count") == 1
+            and causes.get("active_slow_gap", {}).get("count") == 1
+            and causes.get("model_switch", {}).get("count") == 1
+            and causes.get("compaction_reset", {}).get("count") == 1
+            and runs.get("runs") == 1
+            and runs.get("max_streak") == 3
+        )
+    except Exception:
+        pass
+    check("v1.5.0-exp token_report --cost attributes idle/slow/model_switch/compaction & collapse streaks", p_attr.returncode == 0 and attr_ok)
+
+    # v1.5.0-exp: atg fast passthrough (when Rust binary is built or installed)
+    repo_root = os.path.dirname(BIN_DIR)
+    fast_exe = os.path.join(repo_root, "crates", "atg-fast", "target", "release", "atg-fast.exe" if os.name == "nt" else "atg-fast")
+    if os.path.isfile(fast_exe):
+        env_fast = dict(os.environ, ATG_FAST_BIN=fast_exe)
+        p_fv = subprocess.run([sys.executable, atg_py, "fast", "version"], env=env_fast, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_fs = subprocess.run([sys.executable, atg_py, "fast", "snapshot", "--cwd", ws_cap, "--raw"], env=env_fast, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        fs_out = p_fs.stdout.decode("utf-8", errors="replace")
+        check(
+            "v1.5.0-exp atg fast passthrough runs version & snapshot (<=1500B, flags 24KB cap)",
+            p_fv.returncode == 0 and "atg-fast" in p_fv.stdout.decode("utf-8", errors="replace")
+            and p_fs.returncode == 0 and len(fs_out.encode("utf-8")) <= 1500 and "WARN rule cap:" in fs_out,
+        )
+        install_py = os.path.join(repo_root, "install.py")
+        if os.path.isfile(install_py):
+            exp_target = os.path.join(tmp_dir, "exp_install_target")
+            p_inst = subprocess.run([sys.executable, install_py, "--target", exp_target, "--experimental", "--skip-tests", "--no-statusline"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            inst_bin = os.path.join(exp_target, "bin", os.path.basename(fast_exe))
+            inst_plug = os.path.join(exp_target, "experimental", "atg-fast-plugin")
+            staged_ok = os.path.isfile(inst_bin) and os.path.isfile(os.path.join(inst_plug, "hooks.json"))
+            p_uninst = subprocess.run([sys.executable, install_py, "--target", exp_target, "--uninstall"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            check(
+                "v1.5.0-exp install.py --experimental stages binary+plugin & --uninstall cleans up",
+                p_inst.returncode == 0 and staged_ok
+                and p_uninst.returncode == 0 and not os.path.exists(inst_bin) and not os.path.exists(inst_plug),
+            )
+
 
 def test_p1_security_reliability_ux(tmp_dir: str) -> None:
     print("\n=== 3C. P1 SECURITY, RELIABILITY & UX REGRESSION SUITE ===")
