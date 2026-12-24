@@ -1,7 +1,8 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_INLINE_BUDGET: usize = 8_800;
@@ -106,52 +107,75 @@ pub fn allocate_water_fill(total_budget: usize, demands: &[usize]) -> Vec<usize>
     alloc
 }
 
-/// Strip ANSI escape sequences (CSI and OSC) for clean, token-efficient output.
+/// Strip ANSI escape sequences (CSI and OSC) safely across arbitrary UTF-8 input.
 pub fn strip_ansi(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    i += 2;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                b']' => {
-                    i += 2;
-                    while i < bytes.len() && bytes[i] != 0x07 {
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 1;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
                             break;
                         }
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
                     }
                     continue;
                 }
-                _ => {
-                    i += 2;
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
                     continue;
                 }
+                Some(_) => {
+                    chars.next();
+                    continue;
+                }
+                None => continue,
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
 
-/// Private FIFO spill directory under OS temp.
+fn per_user_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = fs::metadata("/proc/self") {
+                return format!("u{}", meta.uid());
+            }
+        }
+        if let Ok(user) = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .or_else(|_| std::env::var("USERNAME"))
+        {
+            let sanitized: String = user
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(32)
+                .collect();
+            if !sanitized.is_empty() {
+                return sanitized;
+            }
+        }
+        format!("p{}", std::process::id())
+    })
+}
+
+/// Private per-user FIFO spill directory under OS temp.
 pub fn spill_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("ATG_FAST_SPILL_DIR") {
         let trimmed = custom.trim();
@@ -159,17 +183,37 @@ pub fn spill_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    std::env::temp_dir().join("atg_fast_spills")
+    std::env::temp_dir().join(format!("atg_fast_spills_{}", per_user_tag()))
 }
 
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if dir.exists() {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "spill directory must be a real directory, not a symlink",
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        } else {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
 }
 
 fn prune_fifo(dir: &Path, keep: usize) {
@@ -201,10 +245,8 @@ fn prune_fifo(dir: &Path, keep: usize) {
     }
 }
 
-/// Write full untruncated payload to a private FIFO spill file and return its path.
-pub fn write_spill(prefix: &str, content: &str) -> io::Result<PathBuf> {
-    let dir = spill_dir();
-    ensure_private_dir(&dir)?;
+fn write_spill_in_dir(dir: &Path, prefix: &str, content: &str) -> io::Result<PathBuf> {
+    ensure_private_dir(dir)?;
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -214,19 +256,35 @@ pub fn write_spill(prefix: &str, content: &str) -> io::Result<PathBuf> {
     let pid = std::process::id();
     let safe_prefix: String = prefix
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(24)
         .collect();
     let fname = format!("{safe_prefix}_{ts}_{pid}_{seq}.log");
     let path = dir.join(fname);
-    fs::write(&path, content.as_bytes())?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    prune_fifo(&dir, MAX_SPILL_FILES);
+    let mut file = opts.open(&path)?;
+    file.write_all(content.as_bytes())?;
+    prune_fifo(dir, MAX_SPILL_FILES);
     Ok(path)
+}
+
+/// Write full untruncated payload to a private FIFO spill file and return its path.
+pub fn write_spill(prefix: &str, content: &str) -> io::Result<PathBuf> {
+    let dir = spill_dir();
+    write_spill_in_dir(&dir, prefix, content)
 }
 
 #[cfg(test)]
@@ -259,5 +317,32 @@ mod tests {
     fn ansi_strip_clean() {
         let raw = "\x1b[31merror\x1b[0m: failed\n";
         assert_eq!(strip_ansi(raw), "error: failed\n");
+    }
+
+    #[test]
+    fn ansi_strip_utf8_never_panics() {
+        // Multi-byte UTF-8 immediately after ESC (previously panicked on byte index += 2)
+        assert_eq!(strip_ansi("\x1b🚀ok"), "ok");
+        // Emoji, CJK, and box-drawing mixed with CSI and OSC sequences
+        let mixed = "\x1b[32m✓\x1b[0m 日本語 🚀 \x1b]0;title\x07┌──┐\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(strip_ansi(mixed), "✓ 日本語 🚀 ┌──┐link");
+        // Trailing lone ESC
+        assert_eq!(strip_ansi("café\x1b"), "café");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_files_and_dir_have_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("atg_fast_spill_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let path = write_spill_in_dir(&dir, "sec", "secret payload").unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "expected 0o700 dir, got {dir_mode:o}");
+        assert_eq!(file_mode, 0o600, "expected 0o600 file, got {file_mode:o}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

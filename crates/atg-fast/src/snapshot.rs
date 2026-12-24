@@ -60,7 +60,12 @@ fn check_rule_files_over_cap(cwd: &Path) -> Vec<(String, u64)> {
                 let display = path
                     .strip_prefix(cwd)
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    .unwrap_or_else(|_| {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                 oversized.push((display, meta.len()));
             }
         }
@@ -145,14 +150,22 @@ fn build_shallow_tree(cwd: &Path, deadline: Instant) -> (String, bool) {
             let name = entry.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "dist" | "build" | ".next"
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "dist"
+                    | "build"
+                    | ".next"
             )
         })
         .build();
 
     for entry in walker.flatten() {
         visited += 1;
-        if visited % 32 == 0 && Instant::now() >= deadline {
+        if visited.is_multiple_of(32) && Instant::now() >= deadline {
             truncated = true;
             break;
         }
@@ -245,7 +258,12 @@ fn compact_git_summary(cwd: &Path) -> Option<String> {
     } else {
         let preview: Vec<&str> = dirty.iter().take(4).copied().collect();
         if dirty.len() > 4 {
-            format!("{} dirty ({}, +{})", dirty.len(), preview.join("; "), dirty.len() - 4)
+            format!(
+                "{} dirty ({}, +{})",
+                dirty.len(),
+                preview.join("; "),
+                dirty.len() - 4
+            )
         } else {
             format!("{} dirty ({})", dirty.len(), preview.join("; "))
         }

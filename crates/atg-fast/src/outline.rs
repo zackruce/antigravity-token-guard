@@ -8,6 +8,10 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::budget::{allocate_water_fill, truncate_utf8, write_spill, DEFAULT_INLINE_BUDGET};
+use crate::path_guard::{resolve_confined_dir, resolve_confined_path};
+
+pub const MAX_OUTLINE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SIGNATURE_LINES: usize = 25;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +108,17 @@ fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
                 }
             }
         }
-        if !saw_open && offset >= 3 {
-            return start_idx + 1;
+        if !saw_open {
+            let trimmed = line.trim();
+            if trimmed.ends_with(';') {
+                return start_idx + offset + 1;
+            }
+            if offset > 0 && trimmed.is_empty() {
+                return start_idx + 1;
+            }
+            if offset >= MAX_SIGNATURE_LINES {
+                return start_idx + 1;
+            }
         }
     }
     lines.len()
@@ -137,7 +150,11 @@ fn extract_symbols(ext: &str, text: &str) -> Vec<SymbolEntry> {
             for (i, line) in lines.iter().enumerate() {
                 if let Some(cap) = p.py.captures(line) {
                     let indent = cap[1].len();
-                    let kind = if cap[2].contains("class") { "class" } else { "def" };
+                    let kind = if cap[2].contains("class") {
+                        "class"
+                    } else {
+                        "def"
+                    };
                     let name = cap[3].to_string();
                     let end_line = find_indent_end(&lines, i, indent);
                     symbols.push(SymbolEntry {
@@ -193,7 +210,11 @@ fn extract_symbols(ext: &str, text: &str) -> Vec<SymbolEntry> {
                         continue;
                     }
                     let name = cap[3].to_string();
-                    let end_line = if line.contains('{') {
+                    let can_have_block = matches!(kw, "function" | "class" | "interface" | "enum")
+                        || line.contains('{')
+                        || line.contains('(')
+                        || line.contains("=>");
+                    let end_line = if can_have_block && !line.trim_end().ends_with(';') {
                         find_brace_end(&lines, i)
                     } else {
                         i + 1
@@ -221,7 +242,7 @@ fn extract_symbols(ext: &str, text: &str) -> Vec<SymbolEntry> {
                 if let Some(cap) = p.go.captures(line) {
                     let kw = &cap[2];
                     let name = cap[3].to_string();
-                    let end_line = if line.contains('{') {
+                    let end_line = if matches!(kw, "func" | "type") || line.contains('{') {
                         find_brace_end(&lines, i)
                     } else {
                         i + 1
@@ -249,7 +270,7 @@ fn extract_symbols(ext: &str, text: &str) -> Vec<SymbolEntry> {
                     if matches!(name.as_str(), "if" | "for" | "while" | "switch" | "return") {
                         continue;
                     }
-                    let end_line = if line.contains('{') {
+                    let end_line = if !line.trim_end().ends_with(';') {
                         find_brace_end(&lines, i)
                     } else {
                         i + 1
@@ -416,11 +437,25 @@ fn parse_range(raw: &str) -> Option<(usize, usize)> {
 }
 
 fn format_one_file(cwd: &Path, spec: &OutlineFileSpec, default_mode: &str) -> String {
-    let path = if Path::new(&spec.path).is_absolute() {
-        PathBuf::from(&spec.path)
-    } else {
-        cwd.join(&spec.path)
+    let path = match resolve_confined_path(cwd, &spec.path) {
+        Ok(p) => p,
+        Err(e) => return format!("## {} [ERROR: {e}]\n", spec.path),
     };
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) => return format!("## {} [ERROR: {e}]\n", spec.path),
+    };
+    if !meta.is_file() {
+        return format!("## {} [ERROR: not a regular file]\n", spec.path);
+    }
+    if meta.len() > MAX_OUTLINE_BYTES {
+        return format!(
+            "## {} [ERROR: file exceeds 2 MiB outline cap ({} bytes > {} bytes)]\n",
+            spec.path,
+            meta.len(),
+            MAX_OUTLINE_BYTES
+        );
+    }
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => return format!("## {} [ERROR: {e}]\n", spec.path),
@@ -435,8 +470,19 @@ fn format_one_file(cwd: &Path, spec: &OutlineFileSpec, default_mode: &str) -> St
     if let Some(ranges) = &spec.line_ranges {
         for r in ranges {
             if let Some((start, end)) = parse_range(r) {
-                let s = start.min(lines.len().max(1));
-                let e = end.min(lines.len());
+                if lines.is_empty() {
+                    out.push_str(&format!("--- L{start}-L{end} (file is empty) ---\n"));
+                    continue;
+                }
+                if start > lines.len() {
+                    out.push_str(&format!(
+                        "--- L{start}-L{end} (out of range; file has {} lines) ---\n",
+                        lines.len()
+                    ));
+                    continue;
+                }
+                let s = start.clamp(1, lines.len());
+                let e = end.clamp(s, lines.len());
                 out.push_str(&format!("--- L{s}-L{e} ---\n"));
                 for idx in s..=e {
                     if let Some(line) = lines.get(idx - 1) {
@@ -520,14 +566,7 @@ pub fn run_batch_outline(base_cwd: &Path, req: OutlineRequest) -> Result<String,
     if req.files.is_empty() || req.files.len() > 12 {
         return Err("batch_outline requires between 1 and 12 files".into());
     }
-    let cwd = req
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| base_cwd.to_path_buf());
-    if !cwd.is_dir() {
-        return Err(format!("cwd does not exist or is not a directory: {}", cwd.display()));
-    }
+    let cwd = resolve_confined_dir(base_cwd, req.cwd.as_deref())?;
 
     let default_mode = req.mode.as_deref().unwrap_or("outline");
     let max_bytes = req
@@ -547,7 +586,10 @@ pub fn run_batch_outline(base_cwd: &Path, req: OutlineRequest) -> Result<String,
     }
 
     let spill_note = match write_spill("outline", &sections.join("\n")) {
-        Ok(p) => format!("\n[truncated to {max_bytes}B; full outline: {}]", p.display()),
+        Ok(p) => format!(
+            "\n[truncated to {max_bytes}B; full outline: {}]",
+            p.display()
+        ),
         Err(_) => format!("\n[truncated to {max_bytes}B]"),
     };
 
@@ -556,7 +598,7 @@ pub fn run_batch_outline(base_cwd: &Path, req: OutlineRequest) -> Result<String,
     let allocs = allocate_water_fill(avail, &demands);
 
     let mut out = String::with_capacity(max_bytes);
-    for (sec, cap) in sections.iter().zip(allocs.into_iter()) {
+    for (sec, cap) in sections.iter().zip(allocs) {
         if sec.len() <= cap {
             out.push_str(sec);
         } else {
@@ -620,5 +662,123 @@ mod tests {
         assert!(body.contains("return x + 1"), "{body}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outlines_multiline_signatures_and_clamps_line_ranges() {
+        let tmp = std::env::temp_dir().join(format!("atg_fast_outline_ml_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rs_src = concat!(
+            "pub fn long_signature(\n",
+            "    a: usize,\n",
+            "    b: usize,\n",
+            "    c: usize,\n",
+            "    d: usize,\n",
+            "    e: usize,\n",
+            ") -> usize\n",
+            "where\n",
+            "    usize: Copy,\n",
+            "{\n",
+            "    a + b + c + d + e\n",
+            "}\n",
+        );
+        fs::write(tmp.join("multi.rs"), rs_src).unwrap();
+        fs::write(tmp.join("empty.rs"), "").unwrap();
+
+        let body = run_batch_outline(
+            &tmp,
+            OutlineRequest {
+                files: vec![OutlineFileSpec {
+                    path: "multi.rs".into(),
+                    symbols: Some(vec!["long_signature".into()]),
+                    line_ranges: None,
+                    mode: None,
+                }],
+                mode: None,
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(body.contains("[L1-L12]"), "{body}");
+        assert!(body.contains("a + b + c + d + e"), "{body}");
+
+        // Clamped and out-of-range lineRanges
+        let ranged = run_batch_outline(
+            &tmp,
+            OutlineRequest {
+                files: vec![
+                    OutlineFileSpec {
+                        path: "multi.rs".into(),
+                        symbols: None,
+                        line_ranges: Some(vec!["10-999".into(), "50-100".into()]),
+                        mode: None,
+                    },
+                    OutlineFileSpec {
+                        path: "empty.rs".into(),
+                        symbols: None,
+                        line_ranges: Some(vec!["1-10".into()]),
+                        mode: None,
+                    },
+                ],
+                mode: None,
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(ranged.contains("--- L10-L12 ---"), "{ranged}");
+        assert!(ranged.contains("out of range"), "{ranged}");
+        assert!(ranged.contains("file is empty"), "{ranged}");
+        assert!(!ranged.contains("L1-L0"), "{ranged}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_2mib_cap_and_workspace_confinement() {
+        let base =
+            std::env::temp_dir().join(format!("atg_fast_outline_sec_{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        fs::write(
+            ws.join("huge.txt"),
+            vec![b'a'; (MAX_OUTLINE_BYTES as usize) + 128],
+        )
+        .unwrap();
+
+        let res = run_batch_outline(
+            &ws,
+            OutlineRequest {
+                files: vec![
+                    OutlineFileSpec {
+                        path: "huge.txt".into(),
+                        symbols: None,
+                        line_ranges: None,
+                        mode: None,
+                    },
+                    OutlineFileSpec {
+                        path: "../outside/secret.txt".into(),
+                        symbols: None,
+                        line_ranges: None,
+                        mode: None,
+                    },
+                ],
+                mode: None,
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(res.contains("exceeds 2 MiB outline cap"), "{res}");
+        assert!(res.contains("escapes workspace root"), "{res}");
+        assert!(!res.contains("top-secret"), "{res}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
