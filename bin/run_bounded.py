@@ -50,16 +50,77 @@ ERR_LOC_RES = (
     re.compile(r'([A-Za-z0-9_./\\-]+\.(?:rs|py|ts|tsx|js|jsx|go|c|cpp|h|hpp|java|kt|cs)):(\d+)(?::\d+)?'),
 )
 
+SNIPPET_ALLOWED_EXTS = frozenset({
+    ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".go",
+    ".c", ".cpp", ".h", ".hpp", ".java", ".kt", ".cs",
+})
 
-def _extract_error_snippets(err_lines: list[str], radius: int = 2) -> list[str]:
-    """Attach tiny +-radius source previews for the first unique existing file:line frames."""
+SNIPPET_DENIED_EXTS = frozenset({
+    ".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".crt", ".cer",
+})
+
+SNIPPET_DENIED_NAMES = frozenset({
+    ".env", ".netrc", ".npmrc", ".pypirc", ".pgpass", ".htpasswd",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+})
+
+SNIPPET_DENIED_NAME_RE = re.compile(
+    r"(?i)(?:^\.env(?:\.|$)|(?:^|[._-])(?:credentials?|secrets?|passwd|htpasswd|private[_-]?key)(?:$|[._-]))"
+)
+
+
+def _is_denied_snippet_name(path: str) -> bool:
+    base = os.path.basename(path).lower()
+    if not base:
+        return True
+    if base in SNIPPET_DENIED_NAMES:
+        return True
+    if SNIPPET_DENIED_NAME_RE.search(base):
+        return True
+    _, ext = os.path.splitext(base)
+    return ext in SNIPPET_DENIED_EXTS
+
+
+def _is_safe_snippet_path(cand_path: str, workspace_root: str) -> str | None:
+    """Resolve cand_path and allow only non-secret source files inside workspace_root."""
+    if not cand_path or _is_denied_snippet_name(cand_path):
+        return None
+    try:
+        ws_real = os.path.realpath(workspace_root)
+        target = cand_path if os.path.isabs(cand_path) else os.path.join(ws_real, cand_path)
+        cand_real = os.path.realpath(target)
+    except OSError:
+        return None
+    if not os.path.isfile(cand_real):
+        return None
+    try:
+        if os.path.commonpath([os.path.normcase(ws_real), os.path.normcase(cand_real)]) != os.path.normcase(ws_real):
+            return None
+    except ValueError:
+        return None
+    if _is_denied_snippet_name(cand_real):
+        return None
+    _, ext = os.path.splitext(os.path.basename(cand_real).lower())
+    if ext not in SNIPPET_ALLOWED_EXTS:
+        return None
+    return cand_real
+
+
+def _extract_error_snippets(
+    err_lines: list[str],
+    radius: int = 2,
+    workspace_root: str | None = None,
+) -> list[str]:
+    """Attach tiny +-radius source previews for the first unique safe workspace file:line frames."""
     if radius <= 0 or not err_lines:
         return []
+    ws_root = workspace_root if workspace_root is not None else os.getcwd()
     seen_locs: set[tuple[str, int]] = set()
     snippets: list[str] = []
     for raw in err_lines:
+        clean = _strip_ansi(raw)
         for pat in ERR_LOC_RES:
-            m = pat.search(raw)
+            m = pat.search(clean)
             if not m:
                 continue
             cand_path, line_str = m.group(1), m.group(2)
@@ -67,14 +128,17 @@ def _extract_error_snippets(err_lines: list[str], radius: int = 2) -> list[str]:
                 lineno = int(line_str)
             except ValueError:
                 continue
-            if lineno <= 0 or not os.path.isfile(cand_path):
+            if lineno <= 0:
                 continue
-            key = (os.path.normcase(os.path.abspath(cand_path)), lineno)
+            safe_path = _is_safe_snippet_path(cand_path, ws_root)
+            if not safe_path:
+                continue
+            key = (os.path.normcase(safe_path), lineno)
             if key in seen_locs:
                 continue
             seen_locs.add(key)
             try:
-                with open(cand_path, 'r', encoding='utf-8', errors='replace') as fh:
+                with open(safe_path, 'r', encoding='utf-8', errors='replace') as fh:
                     start = max(1, lineno - radius)
                     end = lineno + radius
                     block: list[str] = [f'@ {cand_path}:{lineno}']
@@ -182,6 +246,13 @@ class _StreamDeduper:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
     parser = argparse.ArgumentParser(description="Run a shell command with lossless spill-to-file bounding")
     parser.add_argument("-c", "--cmd", help="Shell command string to execute")
     parser.add_argument("--max-chars", type=int, default=MAX_VERBATIM_CHARS)
@@ -328,14 +399,14 @@ def main() -> int:
                 total_lines += 1
                 deduper.feed(line_no_nl)
 
+                display_line = _strip_ansi(line_no_nl) if strip_ansi else line_no_nl
                 if total_lines <= head_limit:
-                    head.append(_trunc_line(line_no_nl))
+                    head.append(_trunc_line(display_line))
                 else:
-                    tail.append((total_lines, _trunc_line(line_no_nl)))
+                    tail.append((total_lines, _trunc_line(display_line)))
                     if len(mid_err_candidates) < MAX_ERR_LINES + tail_limit:
-                        candidate = _strip_ansi(line_no_nl) if strip_ansi else line_no_nl
-                        if ERR_RE.search(candidate):
-                            mid_err_candidates.append((total_lines, f"L{total_lines}: {candidate[:220]}"))
+                        if ERR_RE.search(display_line):
+                            mid_err_candidates.append((total_lines, f"L{total_lines}: {display_line[:220]}"))
             else:
                 # Continuation chunk of an oversized (>128 KB) newline-free line: already spilled verbatim.
                 deduper.overflowed = True

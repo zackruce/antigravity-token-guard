@@ -33,26 +33,58 @@ def _safe_mtime(path: str) -> float:
         return 0.0
 
 
+MAX_TAIL_SCAN_BYTES = 4 * 1024 * 1024
+TAIL_CHUNK_BYTES = 262_144
+_TOKEN_KEYS = ("input_tokens", "cache_read_tokens", "cache_read_input_tokens")
+_NOTIFY_PROCS: list[subprocess.Popen] = []
+
+
+def _safe_int(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _read_tail_ctx(path: str) -> tuple[int, str, str]:
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            start = max(0, size - 262_144)
-            fh.seek(start)
-            chunk = fh.read(size - start).decode("utf-8", errors="replace")
-        for line in reversed(chunk.splitlines()):
-            line = line.strip()
-            if not line or ("input_tokens" not in line and "cache_read_tokens" not in line):
-                continue
-            try:
-                entry = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(entry, dict) and ("input_tokens" in entry or "cache_read_tokens" in entry):
-                in_t = int(entry.get("input_tokens") or 0)
-                ca_t = int(entry.get("cache_read_tokens") or 0)
-                return in_t + ca_t, str(entry.get("model") or ""), str(entry.get("created_at") or "")
+            if size <= 0:
+                return 0, "", ""
+            stop_pos = max(0, size - MAX_TAIL_SCAN_BYTES)
+            pos = size
+            carry = b""
+            while pos > stop_pos:
+                read_start = max(stop_pos, pos - TAIL_CHUNK_BYTES)
+                fh.seek(read_start)
+                buf = fh.read(pos - read_start) + carry
+                pos = read_start
+                raw_lines = buf.splitlines()
+                if pos > stop_pos and raw_lines:
+                    carry = raw_lines[0]
+                    raw_lines = raw_lines[1:]
+                else:
+                    carry = b""
+                for raw_line in reversed(raw_lines):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not any(k in line for k in _TOKEN_KEYS):
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(entry, dict) and any(k in entry for k in _TOKEN_KEYS):
+                        total = (
+                            _safe_int(entry.get("input_tokens"))
+                            + _safe_int(entry.get("cache_read_tokens"))
+                            + _safe_int(entry.get("cache_read_input_tokens"))
+                        )
+                        if total > 0:
+                            return total, str(entry.get("model") or ""), str(entry.get("created_at") or "")
     except Exception:
         pass
     return 0, "", ""
@@ -104,31 +136,41 @@ def scan_sessions(
                     key=_safe_mtime,
                     reverse=True,
                 )
-                if chunks:
-                    cands.append(chunks[0])
-            best_p = ""
-            best_mt = 0.0
+                cands.extend(chunks[:5])
+            existing: list[tuple[str, float]] = []
             for p in cands:
                 if os.path.isfile(p):
                     mt = _safe_mtime(p)
-                    if mt > best_mt:
-                        best_mt = mt
-                        best_p = p
-            if not best_p or best_mt < cutoff:
+                    if mt >= cutoff:
+                        existing.append((p, mt))
+            if not existing:
                 continue
-            ctx, model, created_at = _read_tail_ctx(best_p)
+            existing.sort(key=lambda item: item[1], reverse=True)
+            ctx = 0
+            model = ""
+            created_at = ""
+            best_mt = 0.0
+            for p, mt in existing:
+                cand_ctx, cand_model, cand_created = _read_tail_ctx(p)
+                if cand_ctx > 0:
+                    ctx, model, created_at, best_mt = cand_ctx, cand_model, cand_created, mt
+                    break
             if ctx < min_ctx:
                 continue
+            eff_ttl = max(1, ttl_secs)
+            eff_warn = warn_secs
+            if eff_warn >= eff_ttl:
+                eff_warn = max(1, min(eff_ttl - 1, int(eff_ttl * 0.8))) if eff_ttl > 1 else 0
             idle = _idle_secs(created_at, best_mt)
-            if idle >= ttl_secs:
+            if idle >= eff_ttl:
                 state = "cold"
                 rem = 0
-            elif idle >= warn_secs:
+            elif idle >= eff_warn:
                 state = "expiring"
-                rem = max(1, int(ttl_secs - idle))
+                rem = max(1, int(eff_ttl - idle))
             else:
                 state = "warm"
-                rem = max(1, int(ttl_secs - idle))
+                rem = max(1, int(eff_ttl - idle))
             results.append({
                 "conversation_id": cid,
                 "surface": surf,
@@ -144,8 +186,32 @@ def scan_sessions(
     return results
 
 
+def reap_notifications(wait: bool = False) -> int:
+    """Reap finished desktop notification child processes to prevent Unix zombies."""
+    reaped = 0
+    still_running: list[subprocess.Popen] = []
+    for proc in _NOTIFY_PROCS:
+        try:
+            if proc.poll() is not None:
+                reaped += 1
+                continue
+            if wait:
+                try:
+                    proc.wait(timeout=2.0)
+                    reaped += 1
+                    continue
+                except subprocess.TimeoutExpired:
+                    pass
+            still_running.append(proc)
+        except OSError:
+            reaped += 1
+    _NOTIFY_PROCS[:] = still_running
+    return reaped
+
+
 def send_desktop_notification(title: str, message: str) -> bool:
     """Best-effort native OS desktop notification (zero third-party deps)."""
+    reap_notifications(wait=False)
     try:
         if os.name == "nt":
             safe_title = title.replace("'", "''")
@@ -156,28 +222,31 @@ def send_desktop_notification(title: str, message: str) -> bool:
                 "$n.Icon = [System.Drawing.SystemIcons]::Information; "
                 "$n.Visible = $true; "
                 f"$n.ShowBalloonTip(5000, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info); "
-                "Start-Sleep -Milliseconds 300; $n.Dispose()"
+                "Start-Sleep -Milliseconds 5500; $n.Dispose()"
             )
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            _NOTIFY_PROCS.append(proc)
             return True
         if sys.platform == "darwin":
             safe_t = title.replace('"', '\\"')
             safe_m = message.replace('"', '\\"')
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}"'],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            _NOTIFY_PROCS.append(proc)
             return True
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["notify-send", title, message],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        _NOTIFY_PROCS.append(proc)
         return True
     except OSError:
         return False
@@ -200,46 +269,50 @@ def main() -> int:
     notified: set[tuple[str, str]] = set()
     once = args.once or args.as_json
 
-    while True:
-        sessions = scan_sessions(
-            min_ctx=max(1, args.min_ctx),
-            warn_secs=max(1, args.warn_secs),
-            ttl_secs=max(1, args.ttl_secs),
-        )
-        if args.notify:
-            for s in sessions:
-                key = (s["conversation_id"], s["created_at"])
-                if s["cache_state"] == "expiring" and key not in notified:
-                    notified.add(key)
-                    k_tok = s["ctx_tokens"] // 1000
-                    send_desktop_notification(
-                        "Antigravity Cache Expiring",
-                        f"~{k_tok}k ctx ({s['surface']}) expires in ~{s['ttl_remaining_seconds']}s. Send next turn or /compact.",
+    try:
+        while True:
+            reap_notifications(wait=False)
+            sessions = scan_sessions(
+                min_ctx=max(1, args.min_ctx),
+                warn_secs=max(1, args.warn_secs),
+                ttl_secs=max(1, args.ttl_secs),
+            )
+            if args.notify:
+                for s in sessions:
+                    key = (s["conversation_id"], s["created_at"])
+                    if s["cache_state"] == "expiring" and key not in notified:
+                        notified.add(key)
+                        k_tok = s["ctx_tokens"] // 1000
+                        send_desktop_notification(
+                            "Antigravity Cache Expiring",
+                            f"~{k_tok}k ctx ({s['surface']}) expires in ~{s['ttl_remaining_seconds']}s. Send next turn or /compact.",
+                        )
+
+            if args.as_json:
+                print(json.dumps({"sessions": sessions}, indent=2))
+                return 0
+
+            if not sessions:
+                print(f"[atg watch] No active sessions >= {args.min_ctx // 1000}k tokens in the last hour.")
+            else:
+                print(f"{'Surface':16s} | {'Conv':12s} | {'Ctx':>6s} | {'Idle':>6s} | {'State':9s} | {'TTL Rem'}")
+                print("-" * 74)
+                for s in sessions:
+                    rem_txt = f"{s['ttl_remaining_seconds']}s" if s["ttl_remaining_seconds"] > 0 else "cold"
+                    print(
+                        f"{s['surface']:16s} | {s['conversation_id'][:12]:12s} | "
+                        f"{s['ctx_tokens']//1000:5d}k | {int(s['idle_seconds']):5d}s | "
+                        f"{s['cache_state']:9s} | {rem_txt}"
                     )
 
-        if args.as_json:
-            print(json.dumps({"sessions": sessions}, indent=2))
-            return 0
-
-        if not sessions:
-            print(f"[atg watch] No active sessions >= {args.min_ctx // 1000}k tokens in the last hour.")
-        else:
-            print(f"{'Surface':16s} | {'Conv':12s} | {'Ctx':>6s} | {'Idle':>6s} | {'State':9s} | {'TTL Rem'}")
-            print("-" * 74)
-            for s in sessions:
-                rem_txt = f"{s['ttl_remaining_seconds']}s" if s["ttl_remaining_seconds"] > 0 else "cold"
-                print(
-                    f"{s['surface']:16s} | {s['conversation_id'][:12]:12s} | "
-                    f"{s['ctx_tokens']//1000:5d}k | {int(s['idle_seconds']):5d}s | "
-                    f"{s['cache_state']:9s} | {rem_txt}"
-                )
-
-        if once:
-            return 0
-        try:
-            time.sleep(max(5, args.interval))
-        except KeyboardInterrupt:
-            return 0
+            if once:
+                return 0
+            try:
+                time.sleep(max(5, args.interval))
+            except KeyboardInterrupt:
+                return 0
+    finally:
+        reap_notifications(wait=True)
 
 
 if __name__ == "__main__":

@@ -235,6 +235,54 @@ def _safe_profile_name(name: str) -> bool:
     return bool(re.match(r"^[A-Za-z0-9_.-]{1,48}$", name))
 
 
+_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:secret|token|key|password|passwd|auth|credential|cookie|bearer|private)"
+)
+
+
+def _ensure_private_dir(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def _chmod_private(path: str) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _redact_secrets(obj, in_env: bool = False):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            k_str = str(k)
+            if k_str.lower() == "env" and isinstance(v, dict):
+                out[k] = _redact_secrets(v, in_env=True)
+            elif in_env or _SECRET_KEY_RE.search(k_str):
+                if isinstance(v, dict):
+                    out[k] = _redact_secrets(v, in_env=True)
+                elif isinstance(v, list):
+                    out[k] = _redact_secrets(v, in_env=True)
+                elif v is not None and v != "":
+                    out[k] = "[REDACTED]"
+                else:
+                    out[k] = v
+            else:
+                out[k] = _redact_secrets(v, in_env=False)
+        return out
+    if isinstance(obj, list):
+        return [_redact_secrets(item, in_env=in_env) for item in obj]
+    if in_env and obj is not None and obj != "":
+        return "[REDACTED]"
+    return obj
+
+
 def cmd_profile(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="atg profile",
@@ -251,6 +299,11 @@ def cmd_profile(argv: list[str]) -> int:
     parser.add_argument("--servers", default="", help="Comma-separated MCP server names to keep when saving a profile")
     parser.add_argument("--dry-run", action="store_true", help="Preview without modifying mcp_config.json")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    parser.add_argument(
+        "--reveal-secrets",
+        action="store_true",
+        help="Show raw unredacted credentials in `show --json` output",
+    )
     args = parser.parse_args(argv)
 
     g_root = gemini_root()
@@ -258,7 +311,7 @@ def cmd_profile(argv: list[str]) -> int:
     mcp_p = _mcp_config_path(g_root, args.surface)
 
     if args.action == "list":
-        os.makedirs(pdir, exist_ok=True)
+        _ensure_private_dir(pdir)
         names = sorted(
             os.path.splitext(n)[0]
             for n in os.listdir(pdir)
@@ -288,7 +341,8 @@ def cmd_profile(argv: list[str]) -> int:
                 if isinstance(cfg.get(key), dict):
                     cfg[key] = {k: v for k, v in cfg[key].items() if k in wanted}
         if not args.dry_run:
-            atomic_write_json(prof_file, cfg, indent=2)
+            _ensure_private_dir(pdir)
+            atomic_write_json(prof_file, cfg, indent=2, mode=0o600)
         payload = {"action": "save", "name": args.name, "source": mcp_p, "dest": prof_file, "dry_run": args.dry_run}
         if args.as_json:
             print(json.dumps(payload, indent=2))
@@ -303,7 +357,8 @@ def cmd_profile(argv: list[str]) -> int:
         with open(prof_file, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
         if args.as_json:
-            print(json.dumps(cfg, indent=2))
+            out_cfg = cfg if args.reveal_secrets else _redact_secrets(cfg)
+            print(json.dumps(out_cfg, indent=2))
         else:
             servers = (cfg.get("mcpServers") or cfg.get("servers") or {}) if isinstance(cfg, dict) else {}
             print(f"Profile '{args.name}' ({len(servers)} servers): {', '.join(servers.keys()) or '(none)'}")
@@ -322,7 +377,8 @@ def cmd_profile(argv: list[str]) -> int:
                 ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                 backup_path = f"{mcp_p}.bak.{ts}"
                 shutil.copy2(mcp_p, backup_path)
-            atomic_write_json(mcp_p, cfg, indent=2)
+                _chmod_private(backup_path)
+            atomic_write_json(mcp_p, cfg, indent=2, mode=0o600)
         payload = {
             "action": "use",
             "name": args.name,

@@ -424,6 +424,11 @@ def test_hooks_and_guards(tmp_dir: str) -> tuple[str, str, dict]:
         check("Idle >=5m @85k emits UI-only tip once & dedupes", sm_idle.get("systemMessage") == "" and "idle" in sm_idle.get("metadata", {}).get("user_markdown", "") and r_idle2 == {})
 
         conv_brief = "__test_brief_conv__"
+        # Seed a legacy state file containing serena_brief_hint to confirm schema backward compatibility
+        legacy_brief_path = _conv_state_file(conv_brief)
+        os.makedirs(os.path.dirname(legacy_brief_path), exist_ok=True)
+        with open(legacy_brief_path, "w", encoding="utf-8") as fh:
+            json.dump({"threshold": 0, "serena_brief_hint": True}, fh)
         r_br1, _, _ = run_hook({
             "hookEventName": "PreInvocation",
             "conversationId": conv_brief,
@@ -431,7 +436,7 @@ def test_hooks_and_guards(tmp_dir: str) -> tuple[str, str, dict]:
         })
         r_br2, _, _ = run_hook({
             "hookEventName": "PreInvocation",
-            "conversationId": conv_brief,
+            "conversationId": "__test_brief_fresh__",
             "lastUserInput": "Read brief.md and execute, file tools only, no commands.",
         })
         r_norm, _, _ = run_hook({
@@ -439,10 +444,10 @@ def test_hooks_and_guards(tmp_dir: str) -> tuple[str, str, dict]:
             "conversationId": "__test_normal_conv__",
             "lastUserInput": "Explain how the renderer draws sliders.",
         })
-        sm_br = r_br1.get("injectSteps", [{}])[0].get("systemMessage", {})
         check(
-            "File-tools-only brief auto-enables Serena LSP once & skips normal prompts",
-            "mcp(serena/*)" in sm_br.get("systemMessage", "") and r_br2 == {} and r_norm == {},
+            "PreInvocation respects file-tools-only/no-commands restrictions (no Serena override) & loads legacy state",
+            r_br1 == {} and r_br2 == {} and r_norm == {},
+            f"br1={r_br1}, br2={r_br2}, norm={r_norm}",
         )
 
         # v1.3.0: run_command auto-wrapping for noisy commands (and passthrough for complex/safe commands)
@@ -1535,7 +1540,7 @@ def test_v140_features(tmp_dir: str) -> None:
     rb_py = os.path.join(BIN_DIR, "run_bounded.py")
     err_src_fwd = err_src.replace("\\", "/")
     spam_cmd = f"import sys; print('x'*20000); print('File \"{err_src_fwd}\", line 3, in main\\nValueError: kaboom'); sys.exit(2)"
-    p_rb = subprocess.run([sys.executable, rb_py, "--error-context", "1", "--", sys.executable, "-c", spam_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_rb = subprocess.run([sys.executable, rb_py, "--error-context", "1", "--", sys.executable, "-c", spam_cmd], cwd=tmp_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     rb_out = p_rb.stdout.decode("utf-8", errors="replace")
     check("v1.4.0 run_bounded --error-context embeds +-1 source snippet", p_rb.returncode == 2 and "ERROR SOURCE SNIPPETS" in rb_out and "raise ValueError" in rb_out, rb_out[-240:])
     repo_tmp = os.path.join(tmp_dir, "git_ol")
@@ -1590,12 +1595,312 @@ def test_v140_features(tmp_dir: str) -> None:
     check("v1.4.0 watch --once --json & report --cost --json return valid telemetry", w_ok and rc_ok)
 
 
+def test_p1_security_reliability_ux(tmp_dir: str) -> None:
+    print("\n=== 3C. P1 SECURITY, RELIABILITY & UX REGRESSION SUITE ===")
+    if BIN_DIR not in sys.path:
+        sys.path.insert(0, BIN_DIR)
+
+    # --- Fix 1: Error context secret leak prevention ---
+    ws_dir = os.path.join(tmp_dir, "p1_ws")
+    out_dir = os.path.join(tmp_dir, "p1_outside")
+    os.makedirs(ws_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+
+    outside_env = os.path.join(out_dir, "outside_dummy.env")
+    with open(outside_env, "w", encoding="utf-8") as fh:
+        fh.write("DUMMY_API_KEY=super_secret_123\nDUMMY_DB_URL=postgres://user:pass@host/db\n")
+    outside_py = os.path.join(out_dir, "outside_code.py")
+    with open(outside_py, "w", encoding="utf-8") as fh:
+        fh.write("SECRET_OUTSIDE = 'leak_me_not'\n")
+
+    ws_env = os.path.join(ws_dir, ".env")
+    with open(ws_env, "w", encoding="utf-8") as fh:
+        fh.write("IN_WS_SECRET=do_not_leak_env\n")
+    ws_pem = os.path.join(ws_dir, "private.pem")
+    with open(ws_pem, "w", encoding="utf-8") as fh:
+        fh.write("-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY\n")
+    ws_rs = os.path.join(ws_dir, "lib.rs")
+    with open(ws_rs, "w", encoding="utf-8") as fh:
+        fh.write("fn a() {}\nfn b() {\n    let x: i32 = \"bad\";\n}\nfn c() {}\n")
+
+    # Outside .env path must produce zero snippets
+    out_env_fwd = outside_env.replace("\\", "/")
+    cmd_out_env = f"import sys; print('x'*20000); print('File \"{out_env_fwd}\", line 1, in load'); sys.exit(1)"
+    p_oe = subprocess.run([sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", cmd_out_env], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_oe = p_oe.stdout.decode("utf-8", errors="replace")
+    check(
+        "P1-1: run_bounded blocks outside-workspace .env error snippet leaks",
+        p_oe.returncode == 1 and "ERROR SOURCE SNIPPETS" not in out_oe and "DUMMY_API_KEY" not in out_oe,
+    )
+
+    # In-workspace .env and .pem must produce zero snippets
+    ws_env_fwd = ws_env.replace("\\", "/")
+    ws_pem_fwd = ws_pem.replace("\\", "/")
+    cmd_ws_sec = (
+        f"import sys; print('x'*20000); "
+        f"print('File \"{ws_env_fwd}\", line 1'); "
+        f"print('File \"{ws_pem_fwd}\", line 1'); sys.exit(1)"
+    )
+    p_ws = subprocess.run([sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", cmd_ws_sec], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_ws = p_ws.stdout.decode("utf-8", errors="replace")
+    check(
+        "P1-1: run_bounded blocks in-workspace .env and .pem error snippets",
+        p_ws.returncode == 1 and "ERROR SOURCE SNIPPETS" not in out_ws and "IN_WS_SECRET" not in out_ws and "SECRET_PEM_BODY" not in out_ws,
+    )
+
+    # Symlink inside workspace pointing outside workspace must produce zero snippets
+    sym_py = os.path.join(ws_dir, "escape_link.py")
+    symlink_created = False
+    try:
+        os.symlink(outside_py, sym_py)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        symlink_created = False
+    if symlink_created:
+        sym_fwd = sym_py.replace("\\", "/")
+        cmd_sym = f"import sys; print('x'*20000); print('File \"{sym_fwd}\", line 1'); sys.exit(1)"
+        p_sym = subprocess.run([sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", cmd_sym], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_sym = p_sym.stdout.decode("utf-8", errors="replace")
+        check(
+            "P1-1: run_bounded rejects symlink escaping workspace root",
+            p_sym.returncode == 1 and "ERROR SOURCE SNIPPETS" not in out_sym and "leak_me_not" not in out_sym,
+        )
+
+    # Legitimate in-workspace .rs file still gets +-2 snippet
+    cmd_rs = "import sys; print('x'*20000); print('error[E0308]: mismatched types\\n --> lib.rs:3:18'); sys.exit(1)"
+    p_rs = subprocess.run([sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", cmd_rs], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_rs = p_rs.stdout.decode("utf-8", errors="replace")
+    check(
+        "P1-1: run_bounded retains +-2 snippet for legitimate in-workspace .rs file",
+        p_rs.returncode == 1 and "ERROR SOURCE SNIPPETS" in out_rs and 'let x: i32 = "bad";' in out_rs and "fn a()" in out_rs,
+    )
+
+    # --- Fix 3: MCP profile permissions & secret redaction ---
+    import stat
+    import _common as common_mod
+
+    perm_file = os.path.join(tmp_dir, "private_atomic.txt")
+    with open(perm_file, "w", encoding="utf-8") as fh:
+        fh.write("v1")
+    if os.name != "nt":
+        os.chmod(perm_file, 0o600)
+    common_mod.atomic_write_text(perm_file, "v2")
+    perm_preserved = True if os.name == "nt" else (stat.S_IMODE(os.stat(perm_file).st_mode) == 0o600)
+    check("P1-3: atomic_write_text preserves existing 0o600 file mode on POSIX", perm_preserved)
+
+    g_prof = os.path.join(tmp_dir, "g_p1_prof")
+    os.makedirs(os.path.join(g_prof, "antigravity"), exist_ok=True)
+    mcp_p = os.path.join(g_prof, "antigravity", "mcp_config.json")
+    secret_cfg = {
+        "mcpServers": {
+            "github": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-github"],
+                "env": {"GITHUB_TOKEN": "ghp_super_secret_token_999"},
+                "headers": {"Authorization": "Bearer top_secret_bearer"},
+            },
+            "serena": {"command": "serena"},
+        }
+    }
+    with open(mcp_p, "w", encoding="utf-8") as fh:
+        json.dump(secret_cfg, fh)
+    if os.name != "nt":
+        os.chmod(mcp_p, 0o600)
+    atg_py = os.path.join(BIN_DIR, "atg.py")
+    env_prof = dict(os.environ, GEMINI_HOME=g_prof)
+    p_ps = subprocess.run([sys.executable, atg_py, "profile", "save", "secprof"], env=env_prof, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_pu = subprocess.run([sys.executable, atg_py, "profile", "use", "secprof"], env=env_prof, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_show_red = subprocess.run([sys.executable, atg_py, "profile", "show", "secprof", "--json"], env=env_prof, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_show_rev = subprocess.run([sys.executable, atg_py, "profile", "show", "secprof", "--json", "--reveal-secrets"], env=env_prof, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    pdir = os.path.join(g_prof, "atg_profiles")
+    prof_file = os.path.join(pdir, "secprof.json")
+    baks = glob.glob(mcp_p + ".bak.*")
+    modes_ok = True
+    if os.name != "nt":
+        modes_ok = (
+            stat.S_IMODE(os.stat(pdir).st_mode) == 0o700
+            and stat.S_IMODE(os.stat(prof_file).st_mode) == 0o600
+            and stat.S_IMODE(os.stat(mcp_p).st_mode) == 0o600
+            and bool(baks)
+            and stat.S_IMODE(os.stat(baks[0]).st_mode) == 0o600
+        )
+    red_out = p_show_red.stdout.decode("utf-8", errors="replace")
+    rev_out = p_show_rev.stdout.decode("utf-8", errors="replace")
+    check(
+        "P1-3: atg profile enforces 0o700/0o600 permissions & redacts show --json unless --reveal-secrets",
+        p_ps.returncode == 0
+        and p_pu.returncode == 0
+        and p_show_red.returncode == 0
+        and p_show_rev.returncode == 0
+        and modes_ok
+        and "ghp_super_secret_token_999" not in red_out
+        and "top_secret_bearer" not in red_out
+        and "[REDACTED]" in red_out
+        and "ghp_super_secret_token_999" in rev_out
+        and "top_secret_bearer" in rev_out,
+    )
+
+    # --- Fix 4: Bounded runner UTF-8 cp1252 safety & ANSI stripping ---
+    env_cp1252 = dict(os.environ, PYTHONIOENCODING="cp1252")
+    p_u = subprocess.run(
+        [sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", "import sys; sys.stdout.buffer.write('\\u2713 all checks passed\\n'.encode('utf-8'))"],
+        env=env_cp1252,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    check(
+        "P1-4: run_bounded handles UTF-8 checkmark under PYTHONIOENCODING=cp1252 without crashing",
+        p_u.returncode == 0 and "\u2713" in p_u.stdout.decode("utf-8", errors="replace"),
+        f"rc={p_u.returncode}",
+    )
+
+    colored_cmd = (
+        "import sys; "
+        "print('\\x1b[32mHEAD_OK\\x1b[0m'); "
+        "print('\\n'.join(f'pad {i} ' + 'x'*120 for i in range(130))); "
+        "print('\\x1b[1;31merror[E0308]\\x1b[0m: mismatched types'); "
+        "print('\\x1b[34m --> \\x1b[0mlib.rs\\x1b[33m:3:18\\x1b[0m'); "
+        "sys.exit(1)"
+    )
+    p_col = subprocess.run([sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", colored_cmd], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_col = p_col.stdout.decode("utf-8", errors="replace")
+    m_col = re.search(r"Output spilled to (.+?) \(", out_col)
+    spill_raw_ansi = False
+    if m_col and os.path.isfile(m_col.group(1)):
+        spill_txt = open(m_col.group(1), "r", encoding="utf-8", errors="replace").read()
+        spill_raw_ansi = "\x1b[32mHEAD_OK\x1b[0m" in spill_txt
+        try:
+            os.remove(m_col.group(1))
+        except OSError:
+            pass
+    p_col_no_strip = subprocess.run([sys.executable, RUN_BOUNDED, "--no-ansi-strip", "--", sys.executable, "-c", colored_cmd], cwd=ws_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out_col_ns = p_col_no_strip.stdout.decode("utf-8", errors="replace")
+    m_ns = re.search(r"Output spilled to (.+?) \(", out_col_ns)
+    if m_ns and os.path.isfile(m_ns.group(1)):
+        try:
+            os.remove(m_ns.group(1))
+        except OSError:
+            pass
+    check(
+        "P1-4: run_bounded strips ANSI on HEAD/TAIL, extracts colored snippets (even w/ --no-ansi-strip), keeps spill raw",
+        p_col.returncode == 1
+        and "\x1b[" not in out_col
+        and "ERROR SOURCE SNIPPETS" in out_col
+        and 'let x: i32 = "bad";' in out_col
+        and spill_raw_ansi
+        and "ERROR SOURCE SNIPPETS" in out_col_ns
+        and 'let x: i32 = "bad";' in out_col_ns,
+    )
+
+    # --- Fix 5: Statusline cache:0%, sub-1k tokens, adaptive-cap & cost cues ---
+    if os.path.isfile(STATUSLINE_PY):
+        sl_cold0 = json.dumps({
+            "context_window": {"current_usage": {"input_tokens": 120000, "cache_read_input_tokens": 0}},
+            "cache_hit_pct": 85,
+            "cost": {"total_cost_usd": 1.25},
+        }).encode("utf-8")
+        p_sl0 = subprocess.run([sys.executable, STATUSLINE_PY], input=sl_cold0, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_sl0 = p_sl0.stdout.decode("utf-8", errors="replace").strip()
+
+        sl_sub1k = json.dumps({
+            "context_window": {"current_usage": {"input_tokens": 850, "cache_read_input_tokens": 0}},
+            "cost_usd": 0.04,
+        }).encode("utf-8")
+        p_sl1k = subprocess.run([sys.executable, STATUSLINE_PY], input=sl_sub1k, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_sl1k = p_sl1k.stdout.decode("utf-8", errors="replace").strip()
+        p_sl1k_c = subprocess.run([sys.executable, STATUSLINE_PY, "--compact"], input=sl_sub1k, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_sl1k_c = p_sl1k_c.stdout.decode("utf-8", errors="replace").strip()
+
+        sl_180k = json.dumps({"context_tokens": 185000, "cost": {"total_cost_usd": "bad"}}).encode("utf-8")
+        p_sl180 = subprocess.run([sys.executable, STATUSLINE_PY], input=sl_180k, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_sl180 = p_sl180.stdout.decode("utf-8", errors="replace").strip()
+
+        check(
+            "P1-5: statusline shows cache:0% (no stale fallback), exact sub-1k, adaptive-cap & cost cues",
+            "cache:0%" in out_sl0
+            and "cache:85%" not in out_sl0
+            and "cap:150L" in out_sl0
+            and "cost:$1.25" in out_sl0
+            and "ctx:850" in out_sl1k
+            and "ctx:0k" not in out_sl1k
+            and "cost:$0.04" in out_sl1k
+            and out_sl1k_c.startswith("850 c0%")
+            and "$0.04" in out_sl1k_c
+            and "cap:100L" in out_sl180
+            and "cost:" not in out_sl180,
+            f"0%={out_sl0} | sub1k={out_sl1k} | 180k={out_sl180}",
+        )
+
+    # --- Fix 6: Cache watcher 4MB scan, cache_read_input_tokens, fallback, TTL clamping, reaping, 5.5s sleep ---
+    import cache_watch as cw_mod
+
+    g_cw = os.path.join(tmp_dir, "g_p1_cw")
+    cw_logs = os.path.join(g_cw, "antigravity", "brain", "conv-p1-cw", ".system_generated", "logs")
+    os.makedirs(cw_logs, exist_ok=True)
+    ts_150s_ago = (datetime.now(timezone.utc) - timedelta(seconds=150)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tr_full = os.path.join(cw_logs, "transcript_full.jsonl")
+    with open(tr_full, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"input_tokens": 10000, "cache_read_input_tokens": 90000, "model": "claude-sonnet", "created_at": ts_150s_ago}) + "\n")
+        # 300 KB trailing tool output + trailing 0-token record
+        fh.write(json.dumps({"type": "GENERIC", "content": "Z" * 310_000}) + "\n")
+        fh.write(json.dumps({"input_tokens": 0, "cache_read_input_tokens": 0}) + "\n")
+    # Newer 0-byte sibling transcript.jsonl must not mask transcript_full.jsonl
+    tr_empty = os.path.join(cw_logs, "transcript.jsonl")
+    open(tr_empty, "wb").close()
+    now_t = time.time()
+    os.utime(tr_full, (now_t - 10, now_t - 10))
+    os.utime(tr_empty, (now_t, now_t))
+
+    tail_ctx, tail_model, _ = cw_mod._read_tail_ctx(tr_full)
+    sess = cw_mod.scan_sessions(g_root=g_cw, min_ctx=80_000, warn_secs=240, ttl_secs=180)
+    check(
+        "P1-6: cache_watch scans 300KB tail, reads cache_read_input_tokens, skips 0-tok/0-byte, clamps warn < ttl",
+        tail_ctx == 100_000
+        and tail_model == "claude-sonnet"
+        and len(sess) == 1
+        and sess[0]["ctx_tokens"] == 100_000
+        and sess[0]["cache_state"] == "expiring",
+        f"tail={tail_ctx}, sess={sess}",
+    )
+
+    # Verify Windows balloon tip sleep >= 5500ms in source
+    cw_src = open(os.path.join(BIN_DIR, "cache_watch.py"), "r", encoding="utf-8").read()
+    m_sleep = re.search(r"Start-Sleep\s+-Milliseconds\s+(\d+)", cw_src)
+    win_sleep_ok = bool(m_sleep and int(m_sleep.group(1)) >= 5500)
+    check("P1-6: cache_watch Windows balloon notification sleeps >= 5500ms before Dispose", win_sleep_ok)
+
+    # Verify notification child process reaping on POSIX using a fast shim notify-send
+    if os.name != "nt" and sys.platform != "darwin":
+        ns_dir = os.path.join(tmp_dir, "ns_shim")
+        os.makedirs(ns_dir, exist_ok=True)
+        ns_bin = os.path.join(ns_dir, "notify-send")
+        with open(ns_bin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(ns_bin, 0o755)
+        old_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = ns_dir + os.pathsep + old_path
+            cw_mod._NOTIFY_PROCS.clear()
+            ok_sent = cw_mod.send_desktop_notification("Test", "Hello")
+            time.sleep(0.15)
+            reaped = cw_mod.reap_notifications(wait=True)
+            check(
+                "P1-6: cache_watch tracks & reaps notification child processes with 0 zombies",
+                ok_sent and reaped >= 1 and len(cw_mod._NOTIFY_PROCS) == 0,
+                f"sent={ok_sent} reaped={reaped} remaining={len(cw_mod._NOTIFY_PROCS)}",
+            )
+        finally:
+            os.environ["PATH"] = old_path
+
+
 def main() -> int:
     tmp_dir = tempfile.mkdtemp(prefix="agy_l2_test_")
     try:
         big_rs, big_json, _ = test_hooks_and_guards(tmp_dir)
         test_outline_bounded_statusline(tmp_dir, big_rs, big_json)
         test_v140_features(tmp_dir)
+        test_p1_security_reliability_ux(tmp_dir)
         serena_bench = test_serena_live_and_benchmark()
         run_before_after_token_benchmark(big_rs, big_json, serena_bench)
     finally:

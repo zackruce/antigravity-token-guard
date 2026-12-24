@@ -28,6 +28,12 @@ def _safe_float(val, default: float | None = None) -> float | None:
         return default
 
 
+def _fmt_tokens(n: int) -> str:
+    if n < 1000:
+        return str(n)
+    return f"{n // 1000}k"
+
+
 def format_statusline(data: dict, compact: bool = False) -> str:
     parts: list[str] = []
     cw = data.get("context_window")
@@ -45,27 +51,33 @@ def format_statusline(data: dict, compact: bool = False) -> str:
     if cache_raw is None:
         cache_raw = cw.get("cache_read_tokens")
     cache_tok = _safe_int(cache_raw, 0)
+    has_nested_usage = in_tok > 0 or (cache_raw is not None and _safe_int(cache_raw, -1) >= 0)
 
     ctx_now = in_tok + cache_tok
     if ctx_now == 0 and data.get("context_tokens") is not None:
         ctx_now = _safe_int(data.get("context_tokens"), 0)
 
     hit_pct: float | None = None
-    if ctx_now > 0 and cache_tok > 0:
+    if ctx_now > 0 and has_nested_usage:
         hit_pct = (cache_tok / ctx_now) * 100.0
     elif data.get("cache_hit_pct") is not None:
         hit_pct = _safe_float(data.get("cache_hit_pct"))
 
     if ctx_now > 0:
+        tok_str = _fmt_tokens(ctx_now)
         if compact:
-            parts.append(f"{ctx_now // 1000}k")
+            parts.append(tok_str)
             if hit_pct is not None:
                 parts.append(f"c{hit_pct:.0f}%")
         else:
             pct_str = f" ({used_pct:.0f}%)" if used_pct is not None else ""
-            parts.append(f"ctx:{ctx_now // 1000}k{pct_str}")
+            parts.append(f"ctx:{tok_str}{pct_str}")
             if hit_pct is not None:
                 parts.append(f"cache:{hit_pct:.0f}%")
+            if ctx_now >= 180_000:
+                parts.append("cap:100L")
+            elif ctx_now >= 120_000:
+                parts.append("cap:150L")
     elif used_pct is not None:
         parts.append(f"{used_pct:.0f}%" if compact else f"ctx:{used_pct:.0f}%")
 
@@ -81,6 +93,15 @@ def format_statusline(data: dict, compact: bool = False) -> str:
         elif idle_s >= 240:
             rem = max(1, int(300 - idle_s))
             parts.append(f"[ttl:{rem}s]" if compact else f"[cache:expiring {rem}s]")
+
+    cost_obj = data.get("cost")
+    cost_usd: float | None = None
+    if isinstance(cost_obj, dict):
+        cost_usd = _safe_float(cost_obj.get("total_cost_usd"))
+    if cost_usd is None:
+        cost_usd = _safe_float(data.get("cost_usd"))
+    if cost_usd is not None and cost_usd >= 0:
+        parts.append(f"${cost_usd:.2f}" if compact else f"cost:${cost_usd:.2f}")
 
     quota = data.get("quota")
     quota_pct: float | None = None
