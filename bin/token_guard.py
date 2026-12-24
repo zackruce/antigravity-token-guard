@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 
@@ -44,7 +45,16 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import FileLock, SURFACE_DIRS, atomic_write_json, env_bool, env_int, gemini_root
+from _common import (
+    FileLock,
+    SURFACE_DIRS,
+    atomic_write_json,
+    env_bool,
+    env_int,
+    gemini_root,
+    is_safe_conv_id,
+    safe_brain_conv_dir,
+)
 
 
 def _env_int_multi(names: tuple[str, ...], default: int, min_val: int = 1) -> int:
@@ -213,9 +223,13 @@ def _resolve_transcript_candidates(transcript_path: str, conv_id: str = "") -> l
             chunks = sorted(glob.glob(chunk_glob), key=_chunk_sort_key, reverse=True)
             if chunks:
                 candidates.append(chunks[0])
-    elif conv_id:
+    elif conv_id and is_safe_conv_id(conv_id):
         for surf in SURFACE_DIRS:
-            log_dir = os.path.join(GEMINI_ROOT, surf, "brain", conv_id, ".system_generated", "logs")
+            brain_dir = os.path.join(GEMINI_ROOT, surf, "brain")
+            conv_dir = safe_brain_conv_dir(brain_dir, conv_id)
+            if not conv_dir:
+                continue
+            log_dir = os.path.join(conv_dir, ".system_generated", "logs")
             if os.path.isdir(log_dir):
                 surf_cands = [
                     os.path.join(log_dir, "transcript_full.jsonl"),
@@ -257,7 +271,8 @@ def _resolve_transcript_candidates(transcript_path: str, conv_id: str = "") -> l
     return existing
 
 
-def _read_latest_context_tokens(transcript_path: str, conv_id: str = "") -> tuple[int, str, str]:
+def _read_latest_turn_usage(transcript_path: str, conv_id: str = "") -> tuple[int, int, str, str]:
+    """Return (input_tokens, cache_read_tokens, model, created_at) from the latest usage record."""
     targets = _resolve_transcript_candidates(transcript_path, conv_id=conv_id)
     for target in targets:
         try:
@@ -271,27 +286,43 @@ def _read_latest_context_tokens(transcript_path: str, conv_id: str = "") -> tupl
                     chunk = fh.read(min(window, size - start)).decode("utf-8", errors="replace")
                     for line in reversed(chunk.splitlines()):
                         line = line.strip()
-                        if not line or ("input_tokens" not in line and "cache_read_tokens" not in line):
+                        if not line or (
+                            "input_tokens" not in line
+                            and "cache_read_tokens" not in line
+                            and "cache_read_input_tokens" not in line
+                        ):
                             continue
                         try:
                             entry = json.loads(line)
                         except Exception:
                             continue
-                        if isinstance(entry, dict) and ("input_tokens" in entry or "cache_read_tokens" in entry):
+                        if isinstance(entry, dict) and (
+                            "input_tokens" in entry
+                            or "cache_read_tokens" in entry
+                            or "cache_read_input_tokens" in entry
+                        ):
                             try:
                                 in_tok = int(entry.get("input_tokens") or 0)
-                                cache_tok = int(entry.get("cache_read_tokens") or 0)
+                                cache_raw = entry.get("cache_read_tokens")
+                                if cache_raw is None:
+                                    cache_raw = entry.get("cache_read_input_tokens")
+                                cache_tok = int(cache_raw or 0)
                             except (TypeError, ValueError):
                                 continue
                             model = str(entry.get("model") or "")
                             created_at = str(entry.get("created_at") or "")
-                            return in_tok + cache_tok, model, created_at
+                            return in_tok, cache_tok, model, created_at
                     if start == 0 or window >= MAX_TAIL_BYTES:
                         break
                     window = min(window * 2, MAX_TAIL_BYTES)
         except OSError:
             continue
-    return 0, "", ""
+    return 0, 0, "", ""
+
+
+def _read_latest_context_tokens(transcript_path: str, conv_id: str = "") -> tuple[int, str, str]:
+    in_tok, cache_tok, model, created_at = _read_latest_turn_usage(transcript_path, conv_id=conv_id)
+    return in_tok + cache_tok, model, created_at
 
 
 LOCK_PATH = STATE_PATH + ".lock"
@@ -388,38 +419,55 @@ def _parse_conv_state(raw) -> dict:
         reads = raw.get("seen_reads")
         searches = raw.get("seen_searches")
         cmds = raw.get("recent_cmds")
+        last_ctx = int(raw.get("last_ctx") or raw.get("last_context_tokens") or 0)
+        raw_est = raw.get("est_turns_remaining")
+        try:
+            est_turns = int(raw_est) if raw_est is not None and not isinstance(raw_est, bool) else None
+        except (TypeError, ValueError):
+            est_turns = None
+        try:
+            ema_delta = float(raw.get("ema_delta_tok") or 0.0)
+        except (TypeError, ValueError):
+            ema_delta = 0.0
         return {
             "threshold": int(raw.get("threshold") or 0),
             "last_idle_ts": str(raw.get("last_idle_ts") or ""),
             "last_prewarn_ts": str(raw.get("last_prewarn_ts") or ""),
-            "last_ctx": int(raw.get("last_ctx") or 0),
+            "last_ctx": last_ctx,
+            "last_context_tokens": last_ctx,
+            "consecutive_cold_misses": max(0, int(raw.get("consecutive_cold_misses") or 0)),
+            "ema_delta_tok": max(0.0, ema_delta),
+            "delta_turns": max(0, int(raw.get("delta_turns") or 0)),
+            "est_turns_remaining": est_turns,
+            "handoff_tip_emitted": bool(raw.get("handoff_tip_emitted", False)),
+            "last_usage_ts": str(raw.get("last_usage_ts") or ""),
             "seen_reads": reads if isinstance(reads, dict) else {},
             "seen_searches": searches if isinstance(searches, dict) else {},
             "recent_cmds": cmds if isinstance(cmds, list) else [],
             "serena_brief_hint": bool(raw.get("serena_brief_hint", False)),
         }
+    base_threshold = 0
     try:
-        return {
-            "threshold": int(raw or 0),
-            "last_idle_ts": "",
-            "last_prewarn_ts": "",
-            "last_ctx": 0,
-            "seen_reads": {},
-            "seen_searches": {},
-            "recent_cmds": [],
-            "serena_brief_hint": False,
-        }
+        base_threshold = int(raw or 0)
     except Exception:
-        return {
-            "threshold": 0,
-            "last_idle_ts": "",
-            "last_prewarn_ts": "",
-            "last_ctx": 0,
-            "seen_reads": {},
-            "seen_searches": {},
-            "recent_cmds": [],
-            "serena_brief_hint": False,
-        }
+        base_threshold = 0
+    return {
+        "threshold": base_threshold,
+        "last_idle_ts": "",
+        "last_prewarn_ts": "",
+        "last_ctx": 0,
+        "last_context_tokens": 0,
+        "consecutive_cold_misses": 0,
+        "ema_delta_tok": 0.0,
+        "delta_turns": 0,
+        "est_turns_remaining": None,
+        "handoff_tip_emitted": False,
+        "last_usage_ts": "",
+        "seen_reads": {},
+        "seen_searches": {},
+        "recent_cmds": [],
+        "serena_brief_hint": False,
+    }
 
 
 def _idle_seconds(created_at: str) -> float:
@@ -444,12 +492,16 @@ def _format_duration(seconds: float) -> str:
     return f"{hours}h {rem}m" if rem else f"{hours}h"
 
 
+COMPACTION_RUNWAY_TARGET_TOKENS = 200_000
+
+
 def _handle_pre_invocation(payload: dict) -> dict:
     conv_id = str(payload.get("conversationId") or "")
     transcript_path = str(payload.get("transcriptPath") or "")
     model_hint = str(payload.get("modelName") or "")
 
-    ctx_tokens, model_from_log, last_ts = _read_latest_context_tokens(transcript_path, conv_id=conv_id)
+    in_tok, cache_tok, model_from_log, last_ts = _read_latest_turn_usage(transcript_path, conv_id=conv_id)
+    ctx_tokens = in_tok + cache_tok
     if not conv_id:
         return {}
 
@@ -457,6 +509,9 @@ def _handle_pre_invocation(payload: dict) -> dict:
     crossed = 0
     idle_hit = False
     prewarn_hit = False
+    handoff_tip_hit = False
+    collapse_streak = 0
+    est_turns_rem: int | None = None
     idle_secs = 0.0
     stat_deltas: dict[str, int] = {}
 
@@ -467,10 +522,11 @@ def _handle_pre_invocation(payload: dict) -> dict:
         # Post-compaction reset: if context dropped significantly below last notified tier or last_ctx
         last_notified = conv_state["threshold"]
         prev_ctx = conv_state["last_ctx"]
-        if ctx_tokens > 0 and (
+        compacted = ctx_tokens > 0 and (
             (last_notified > 0 and ctx_tokens < int(last_notified * 0.70))
             or (prev_ctx >= 60_000 and ctx_tokens < int(prev_ctx * 0.65))
-        ):
+        )
+        if compacted:
             new_floor = 0
             for t in ALL_THRESHOLDS:
                 if ctx_tokens >= t:
@@ -479,17 +535,52 @@ def _handle_pre_invocation(payload: dict) -> dict:
             conv_state["seen_reads"] = {}
             conv_state["seen_searches"] = {}
             conv_state["recent_cmds"] = []
+            conv_state["consecutive_cold_misses"] = 0
+            conv_state["ema_delta_tok"] = 0.0
+            conv_state["delta_turns"] = 0
+            conv_state["est_turns_remaining"] = None
+            conv_state["handoff_tip_emitted"] = False
             last_notified = new_floor
+            dirty = True
+
+        # Track consecutive cold-miss streaks and 3-turn EMA delta_tok/turn runway
+        is_new_turn = ctx_tokens > 0 and (
+            (bool(last_ts) and last_ts != conv_state["last_usage_ts"])
+            or (not last_ts and ctx_tokens != prev_ctx)
+        )
+        if is_new_turn:
+            if last_ts:
+                conv_state["last_usage_ts"] = last_ts
+            is_cold_turn = (cache_tok == 0 and in_tok > 30_000)
+            if is_cold_turn:
+                conv_state["consecutive_cold_misses"] = int(conv_state["consecutive_cold_misses"]) + 1
+            elif cache_tok > 0:
+                conv_state["consecutive_cold_misses"] = 0
+
+            if not compacted and prev_ctx > 0 and ctx_tokens > prev_ctx:
+                delta = ctx_tokens - prev_ctx
+                prev_ema = float(conv_state["ema_delta_tok"] or 0.0)
+                d_turns = int(conv_state["delta_turns"] or 0)
+                ema = float(delta) if (d_turns == 0 or prev_ema <= 0.0) else (0.5 * delta + 0.5 * prev_ema)
+                conv_state["ema_delta_tok"] = round(ema, 1)
+                conv_state["delta_turns"] = d_turns + 1
+
+            if conv_state["delta_turns"] >= 3 and conv_state["ema_delta_tok"] > 0.0:
+                rem_tok = max(0, COMPACTION_RUNWAY_TARGET_TOKENS - ctx_tokens)
+                conv_state["est_turns_remaining"] = max(0, int(rem_tok / conv_state["ema_delta_tok"]))
+            else:
+                conv_state["est_turns_remaining"] = None
             dirty = True
 
         if ctx_tokens > 0 and ctx_tokens != prev_ctx:
             conv_state["last_ctx"] = ctx_tokens
+            conv_state["last_context_tokens"] = ctx_tokens
             dirty = True
 
-        if ctx_tokens < min(SOFT_UI_THRESHOLDS[0], IDLE_CACHE_THRESHOLD_TOKENS):
-            if dirty:
-                _save_conv_state(conv_path, conv_state)
-        else:
+        collapse_streak = int(conv_state["consecutive_cold_misses"])
+        est_turns_rem = conv_state["est_turns_remaining"]
+
+        if ctx_tokens >= min(SOFT_UI_THRESHOLDS[0], IDLE_CACHE_THRESHOLD_TOKENS):
             for t in ALL_THRESHOLDS:
                 if ctx_tokens >= t and t > last_notified:
                     crossed = t
@@ -510,30 +601,42 @@ def _handle_pre_invocation(payload: dict) -> dict:
                 and last_ts != conv_state["last_prewarn_ts"]
             )
 
-            if not crossed and not idle_hit and not prewarn_hit:
-                if dirty:
-                    _save_conv_state(conv_path, conv_state)
-            else:
-                if crossed:
-                    conv_state["threshold"] = crossed
-                    if crossed < MODEL_THRESHOLDS[0]:
-                        stat_deltas["ui_tips_emitted"] = 1
-                    else:
-                        stat_deltas["model_warnings_emitted"] = 1
-                if idle_hit:
-                    conv_state["last_idle_ts"] = last_ts
-                    if not crossed:
-                        stat_deltas["idle_tips_emitted"] = 1
-                elif prewarn_hit:
-                    conv_state["last_prewarn_ts"] = last_ts
-                    if not crossed:
-                        stat_deltas["cache_prewarns_emitted"] = 1
+        handoff_tip_hit = (
+            not conv_state["handoff_tip_emitted"]
+            and (
+                collapse_streak >= 2
+                or (est_turns_rem is not None and est_turns_rem <= 3)
+            )
+        )
+
+        if not crossed and not idle_hit and not prewarn_hit and not handoff_tip_hit:
+            if dirty:
                 _save_conv_state(conv_path, conv_state)
+        else:
+            if crossed:
+                conv_state["threshold"] = crossed
+                if crossed < MODEL_THRESHOLDS[0]:
+                    stat_deltas["ui_tips_emitted"] = 1
+                else:
+                    stat_deltas["model_warnings_emitted"] = 1
+            if idle_hit:
+                conv_state["last_idle_ts"] = last_ts
+                if not crossed:
+                    stat_deltas["idle_tips_emitted"] = 1
+            elif prewarn_hit:
+                conv_state["last_prewarn_ts"] = last_ts
+                if not crossed:
+                    stat_deltas["cache_prewarns_emitted"] = 1
+            if handoff_tip_hit:
+                conv_state["handoff_tip_emitted"] = True
+                if not crossed and not idle_hit and not prewarn_hit:
+                    stat_deltas["ui_tips_emitted"] = 1
+            _save_conv_state(conv_path, conv_state)
 
     if stat_deltas:
         _record_stats(stat_deltas)
 
-    if not crossed and not idle_hit and not prewarn_hit:
+    if not crossed and not idle_hit and not prewarn_hit and not handoff_tip_hit:
         return {}
 
     model_label = model_from_log or model_hint or "current model"
@@ -544,6 +647,35 @@ def _handle_pre_invocation(payload: dict) -> dict:
         if idle_hit
         else ""
     )
+    handoff_note = ""
+    if handoff_tip_hit:
+        reasons: list[str] = []
+        if collapse_streak >= 2:
+            reasons.append(f"**{collapse_streak} consecutive cold misses** `[collapse:{collapse_streak}x]`")
+        if est_turns_rem is not None and est_turns_rem <= 3:
+            reasons.append(f"**~{est_turns_rem} turn(s)** until 200k compaction `~{est_turns_rem}t`")
+        reason_str = " and ".join(reasons)
+        handoff_note = (
+            f" Detected {reason_str} — run `atg handoff` to checkpoint this session into a <=30-line "
+            "HANDOFF.md and resume cleanly in a fresh thread (0 model tokens)."
+        )
+
+    if not crossed and not idle_hit and not prewarn_hit and handoff_tip_hit:
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {
+                            "user_markdown": (
+                                f"> [!TIP] **Token Guard (Cache/Runway):** Context is **~{k_tokens}k tokens** (`{model_label}`)."
+                                f"{handoff_note}"
+                            )
+                        },
+                    }
+                }
+            ]
+        }
 
     if not crossed:
         if prewarn_hit:
@@ -558,7 +690,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
                                     f"> [!TIP] **Token Guard (Cache Warmth):** Context is **~{k_tokens}k tokens** "
                                     f"(`{model_label}`) and idle **~{int(idle_secs)}s** (~{rem_s}s left in typical 5m cache TTL). "
                                     "Send your next turn now to keep the cache warm, or run `/compact` to shrink any cold rebuild "
-                                    f"from ~{k_tokens}k to ~{est_post_compact_k}k tokens."
+                                    f"from ~{k_tokens}k to ~{est_post_compact_k}k tokens.{handoff_note}"
                                 )
                             },
                         }
@@ -575,7 +707,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
                                 f"> [!TIP] **Token Guard:** Context is **~{k_tokens}k tokens** (`{model_label}`) "
                                 f"and idle **~{_format_duration(idle_secs)}** (prompt cache likely expired — "
                                 f"est. cold rebuild **~{k_tokens}k uncached tok**). "
-                                f"Running `/compact` keeps this same conversation while shrinking the cold rebuild to **~{est_post_compact_k}k tok**."
+                                f"Running `/compact` keeps this same conversation while shrinking the cold rebuild to **~{est_post_compact_k}k tok**.{handoff_note}"
                             )
                         },
                     }
@@ -592,7 +724,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
                         "metadata": {
                             "user_markdown": (
                                 f"> [!TIP] **Token Guard:** Context is **~{k_tokens}k tokens** (`{model_label}`){idle_note}. "
-                                "Running `/compact` at your next milestone keeps replay costs low and responses fast."
+                                f"Running `/compact` at your next milestone keeps replay costs low and responses fast.{handoff_note}"
                             )
                         },
                     }
@@ -612,7 +744,7 @@ def _handle_pre_invocation(payload: dict) -> dict:
                     "metadata": {
                         "user_markdown": (
                             f"> [!WARNING] **Token Guard:** Context reached **~{k_tokens}k tokens** "
-                            f"(`{model_label}`){idle_note}. Run `/compact` to keep this chat lean or checkpoint to a fresh chat."
+                            f"(`{model_label}`){idle_note}. Run `/compact` to keep this chat lean or checkpoint to a fresh chat.{handoff_note}"
                         )
                     },
                 }
@@ -668,7 +800,12 @@ def _inspect_slice(path: str, start_line: int, req_end: int | None, line_cap: in
 
     if req_end is None:
         remaining = actual_last_line - start_line + 1
-        line_capped = remaining > MAX_UNBOUNDED_FILE_LINES
+        unbounded_trigger = (
+            min(MAX_UNBOUNDED_FILE_LINES, line_cap)
+            if line_cap < UNBOUNDED_CAP_LINES
+            else MAX_UNBOUNDED_FILE_LINES
+        )
+        line_capped = remaining > unbounded_trigger
         target_end = (start_line + line_cap - 1) if line_capped else actual_last_line
     else:
         clamped_req = min(req_end, actual_last_line)
@@ -776,15 +913,16 @@ def _maybe_wrap_noisy_command(cmd: str, cwd: str | None = None) -> str | None:
     if not _command_executable_available(first_token, cwd=cwd):
         return None
     exe = os.path.abspath(sys.executable) if sys.executable else ""
-    if exe and " " not in exe:
-        py_exe = exe
-    elif exe and os.name != "nt":
-        import shlex
-
-        py_exe = shlex.quote(exe)
+    if os.name == "nt":
+        if exe and " " not in exe:
+            py_exe = exe
+        else:
+            py_exe = "python"
+        rb_quoted = f'"{RUN_BOUNDED_PATH}"'
     else:
-        py_exe = "python" if os.name == "nt" else "python3"
-    return f'{py_exe} "{RUN_BOUNDED_PATH}" -- {stripped}'
+        py_exe = shlex.quote(exe) if exe else "python3"
+        rb_quoted = shlex.quote(RUN_BOUNDED_PATH)
+    return f"{py_exe} {rb_quoted} -- {stripped}"
 
 
 def _invalidate_file_reads(seen: dict, norm_path: str) -> bool:
@@ -930,6 +1068,15 @@ def _handle_pre_tool_use(payload: dict) -> dict:
             raw_cmd = str(args.get(cmd_key) or "")
             conv_id = str(payload.get("conversationId") or "")
             step_idx_raw = payload.get("stepIdx")
+            cmd_cwd = str(
+                args.get("Cwd")
+                or args.get("cwd")
+                or payload.get("cwd")
+                or payload.get("workspaceRoot")
+                or payload.get("workspace_root")
+                or ""
+            ).strip() or None
+            norm_cwd = os.path.normcase(os.path.abspath(cmd_cwd)) if cmd_cwd else ""
             if SPIN_LOOP_LIMIT >= 2 and conv_id and isinstance(step_idx_raw, int) and raw_cmd.strip():
                 norm_cmd = " ".join(raw_cmd.strip().split())
                 conv_path = _conv_path(conv_id)
@@ -941,17 +1088,23 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                         if isinstance(c, dict)
                         and 0 <= (step_idx_raw - int(c.get("step", -999))) <= DUP_READ_STEP_WINDOW
                     ]
-                    same = [c for c in recent if c.get("cmd") == norm_cmd]
+                    same = [
+                        c for c in recent
+                        if c.get("cmd") == norm_cmd and str(c.get("cwd") or "") == norm_cwd
+                    ]
                     already_warned = any(c.get("warned", False) for c in same)
                     if len(same) >= (SPIN_LOOP_LIMIT - 1) and not already_warned:
-                        recent.append({"cmd": norm_cmd, "step": step_idx_raw, "warned": True})
+                        recent.append({"cmd": norm_cmd, "cwd": norm_cwd, "step": step_idx_raw, "warned": True})
                         conv_state["recent_cmds"] = recent[-10:]
                         _save_conv_state(conv_path, conv_state)
                         spin_denied = True
                     else:
                         if already_warned:
-                            recent = [c for c in recent if c.get("cmd") != norm_cmd]
-                        recent.append({"cmd": norm_cmd, "step": step_idx_raw, "warned": False})
+                            recent = [
+                                c for c in recent
+                                if not (c.get("cmd") == norm_cmd and str(c.get("cwd") or "") == norm_cwd)
+                            ]
+                        recent.append({"cmd": norm_cmd, "cwd": norm_cwd, "step": step_idx_raw, "warned": False})
                         conv_state["recent_cmds"] = recent[-10:]
                         _save_conv_state(conv_path, conv_state)
                 if spin_denied:
@@ -964,14 +1117,6 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                             "or retry once to force re-run."
                         ),
                     }
-            cmd_cwd = str(
-                args.get("Cwd")
-                or args.get("cwd")
-                or payload.get("cwd")
-                or payload.get("workspaceRoot")
-                or payload.get("workspace_root")
-                or ""
-            ).strip() or None
             wrapped = _maybe_wrap_noisy_command(raw_cmd, cwd=cmd_cwd)
             if wrapped:
                 _record_stats({"commands_bounded": 1})
@@ -1138,6 +1283,20 @@ def _handle_pre_tool_use(payload: dict) -> dict:
         conv_ctx = 0
         if conv_id:
             conv_ctx = _parse_conv_state(_load_json_dict(_conv_path(conv_id)))["last_ctx"]
+        if conv_ctx <= 0:
+            transcript_path = str(payload.get("transcriptPath") or "")
+            if transcript_path or conv_id:
+                refreshed_ctx, _, _ = _read_latest_context_tokens(transcript_path, conv_id=conv_id)
+                if refreshed_ctx > 0:
+                    conv_ctx = refreshed_ctx
+                    if conv_id:
+                        c_path = _conv_path(conv_id)
+                        with _state_lock(c_path + ".lock"):
+                            cs = _parse_conv_state(_load_json_dict(c_path))
+                            if cs["last_ctx"] <= 0:
+                                cs["last_ctx"] = refreshed_ctx
+                                cs["last_context_tokens"] = refreshed_ctx
+                                _save_conv_state(c_path, cs)
         eff_unbounded_cap, eff_bounded_cap, eff_max_bytes = _adaptive_caps_for_ctx(conv_ctx)
         line_cap = eff_unbounded_cap if req_end is None else eff_bounded_cap
         eff_end, needs_cap, seen_lines, max_line_bytes, max_line_no = _inspect_slice(
@@ -1197,7 +1356,7 @@ def _handle_pre_tool_use(payload: dict) -> dict:
                     and end_val is None
                     and not noise_retry
                     and ext in INLINE_OUTLINE_EXTS
-                    and conv_state["last_ctx"] >= INLINE_OUTLINE_MIN_CTX
+                    and max(conv_state["last_ctx"], conv_ctx) >= INLINE_OUTLINE_MIN_CTX
                 ):
                     ol_key = f"outline:{norm_path}"
                     prev_ol = seen.get(ol_key)

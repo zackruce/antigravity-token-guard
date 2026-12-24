@@ -6,7 +6,7 @@ or `chunks/transcript/*.jsonl` logs.
 """
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import csv
 from datetime import datetime, timezone
 import glob
@@ -194,6 +194,8 @@ def collect(
     for surface, root in active_surfaces:
         for cid, paths in _iter_conversation_transcripts(root, cutoff_mtime):
             last_tool = ""
+            pending_by_id: dict[str, str] = {}
+            pending_fifo: deque[str] = deque()
             last_day = _day_from_mtime(paths[0]) if paths else "unknown"
             prev_ts: float | None = None
             prev_model = ""
@@ -201,6 +203,20 @@ def collect(
             streak_len = 0
             streak_tokens = 0
             streak_day = last_day
+
+            def _resolve_tool_name(call_id: str = "") -> str:
+                if call_id and call_id in pending_by_id:
+                    tname = pending_by_id.pop(call_id)
+                    try:
+                        pending_fifo.remove(tname)
+                    except ValueError:
+                        pass
+                    return tname
+                if pending_fifo:
+                    tname = pending_fifo.popleft()
+                    return tname
+                return last_tool
+
             for path in paths:
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -212,11 +228,12 @@ def collect(
                             if not (has_tok or has_tc or is_gen):
                                 continue
 
-                            if is_gen and not has_tok and not has_tc:
-                                if last_tool and last_day != "unknown":
+                            has_call_id = ('"tool_call_id"' in line or '"call_id"' in line)
+                            if is_gen and not has_tok and not has_tc and not has_call_id:
+                                tool_name = _resolve_tool_name()
+                                if tool_name and last_day != "unknown":
                                     sz = max(0, len(line) - 140)
-                                    by_day_surface[(last_day, surface)]["tool_chars"][last_tool] += sz
-                                    global_tool_chars[last_tool] += sz
+                                    by_day_surface[(last_day, surface)]["tool_chars"][tool_name] += sz
                                 continue
 
                             try:
@@ -233,14 +250,22 @@ def collect(
 
                             tcs = d.get("tool_calls") or []
                             if tcs and isinstance(tcs, list):
-                                tail_tc = tcs[-1]
-                                if isinstance(tail_tc, dict):
-                                    last_tool = str(tail_tc.get("name") or "")
+                                for tc in tcs:
+                                    if isinstance(tc, dict):
+                                        tname = str(tc.get("name") or "")
+                                        if tname:
+                                            tc_id = str(tc.get("id") or tc.get("tool_call_id") or "")
+                                            if tc_id:
+                                                pending_by_id[tc_id] = tname
+                                            pending_fifo.append(tname)
+                                            last_tool = tname
 
-                            if d.get("type") == "GENERIC" and last_tool:
-                                sz = len(str(d.get("content") or ""))
-                                by_day_surface[(day, surface)]["tool_chars"][last_tool] += sz
-                                global_tool_chars[last_tool] += sz
+                            if d.get("type") == "GENERIC":
+                                res_cid = str(d.get("tool_call_id") or d.get("call_id") or "")
+                                tool_name = _resolve_tool_name(res_cid)
+                                if tool_name and day != "unknown":
+                                    sz = len(str(d.get("content") or ""))
+                                    by_day_surface[(day, surface)]["tool_chars"][tool_name] += sz
 
                             if not has_tok:
                                 continue
@@ -297,6 +322,9 @@ def collect(
     all_days = sorted({day for day, _ in by_day_surface.keys() if day != "unknown"}, reverse=True)[:days]
     kept_keys = {(day, surface) for day in all_days for surface, _ in active_surfaces}
     for key in kept_keys:
+        bucket = by_day_surface.get(key)
+        if bucket:
+            global_tool_chars.update(bucket["tool_chars"])
         for cause, tok in day_cold_events.get(key, ()):
             cold_causes[cause]["count"] += 1
             cold_causes[cause]["tokens"] += tok

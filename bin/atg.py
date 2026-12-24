@@ -18,6 +18,7 @@ Provides a single entry point for every layer of the pipeline:
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -73,15 +74,70 @@ def _cmd_fast(argv: list[str]) -> int:
     return int(proc.returncode)
 
 
-def _extract_hook_python(hooks_dict: dict) -> str:
+def _split_cmd_tokens(cmd: str, *, posix: bool | None = None) -> list[str]:
+    cmd = cmd.strip()
+    if not cmd:
+        return []
+    use_posix = (os.name != "nt") if posix is None else posix
+    try:
+        toks = shlex.split(cmd, posix=use_posix)
+    except ValueError:
+        parts: list[str] = []
+        if cmd.startswith('"'):
+            end_q = cmd.find('"', 1)
+            if end_q > 1:
+                parts.append(cmd[1:end_q])
+                rest = cmd[end_q + 1 :].strip()
+                if rest:
+                    parts.extend(p.strip('"') for p in rest.split())
+                return parts
+        return [p.strip('"').strip("'") for p in cmd.split()]
+    if not use_posix:
+        toks = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t
+            for t in toks
+        ]
+    return toks
+
+
+def _extract_hook_commands(hooks_dict: dict) -> list[tuple[str, str]]:
+    """Return list of (hook_event, command_str) for all token-guard PreInvocation and PreToolUse hooks."""
     tg = hooks_dict.get("token-guard") or {}
-    for entry in tg.get("PreInvocation", []):
-        cmd = str((entry or {}).get("command") or "").strip()
-        if cmd:
-            if cmd.startswith('"'):
-                end_q = cmd.find('"', 1)
-                return cmd[1:end_q] if end_q > 1 else cmd
-            return cmd.split()[0]
+    if not isinstance(tg, dict):
+        return []
+    cmds: list[tuple[str, str]] = []
+    for entry in tg.get("PreInvocation", []) or []:
+        if isinstance(entry, dict):
+            cmd = str(entry.get("command") or "").strip()
+            if cmd:
+                cmds.append(("PreInvocation", cmd))
+    for group in tg.get("PreToolUse", []) or []:
+        if not isinstance(group, dict):
+            continue
+        for entry in group.get("hooks", []) or []:
+            if isinstance(entry, dict):
+                cmd = str(entry.get("command") or "").strip()
+                if cmd:
+                    cmds.append(("PreToolUse", cmd))
+    return cmds
+
+
+def _extract_hook_python(hooks_dict: dict) -> str:
+    for _, cmd in _extract_hook_commands(hooks_dict):
+        toks = _split_cmd_tokens(cmd)
+        if toks:
+            return toks[0]
+    return ""
+
+
+def _runner_exists(exe: str) -> bool:
+    return bool(exe) and (os.path.isfile(exe) or bool(shutil.which(exe)))
+
+
+def _extract_script_arg(tokens: list[str]) -> str:
+    for tok in tokens[1:]:
+        if not tok.startswith("-"):
+            return tok
     return ""
 
 
@@ -122,15 +178,68 @@ def _cmd_doctor(argv: list[str]) -> int:
             has_tg = "token-guard" in hd
             checks.append(("hooks.json valid & token-guard registered", has_tg, "ok" if has_tg else "missing token-guard key"))
             if has_tg:
-                hook_py = _extract_hook_python(hd)
-                py_ok = bool(hook_py) and (os.path.isfile(hook_py) or bool(shutil.which(hook_py)))
+                hook_cmds = _extract_hook_commands(hd)
+                has_pre_inv = any(ev == "PreInvocation" for ev, _ in hook_cmds)
+                has_pre_tool = any(ev == "PreToolUse" for ev, _ in hook_cmds)
+                checks.append((
+                    "hooks.json PreInvocation & PreToolUse entries",
+                    has_pre_inv and has_pre_tool,
+                    "ok" if (has_pre_inv and has_pre_tool) else f"PreInvocation={has_pre_inv}, PreToolUse={has_pre_tool}",
+                ))
+                bad_runners: list[str] = []
+                bad_scripts: list[str] = []
+                ok_runners: list[str] = []
+                for ev, cmd in hook_cmds:
+                    toks = _split_cmd_tokens(cmd)
+                    py_exe = toks[0] if toks else ""
+                    script_p = _extract_script_arg(toks)
+                    if not _runner_exists(py_exe):
+                        bad_runners.append(f"{ev}: '{py_exe}'")
+                    else:
+                        ok_runners.append(py_exe)
+                    if not script_p or not os.path.isfile(script_p):
+                        bad_scripts.append(f"{ev}: '{script_p or '(missing)'}'")
+                py_ok = bool(hook_cmds) and not bad_runners
                 checks.append((
                     "hooks.json Python runner resolves on PATH",
                     py_ok,
-                    f"{hook_py} -> ok" if py_ok else f"'{hook_py}' not found on PATH (re-run install.py)",
+                    f"{ok_runners[0]} -> ok" if py_ok else f"not found: {', '.join(bad_runners) or 'no commands'} (re-run install.py)",
+                ))
+                script_ok = bool(hook_cmds) and not bad_scripts
+                checks.append((
+                    "hooks.json hook script paths exist",
+                    script_ok,
+                    f"{len(hook_cmds)} command(s) verified" if script_ok else f"missing script: {', '.join(bad_scripts) or 'no commands'}",
                 ))
         except Exception as exc:
             checks.append(("hooks.json valid JSON", False, str(exc)))
+
+    settings_p = os.path.join(g_root, "antigravity-cli", "settings.json")
+    sl_ok = False
+    sl_detail = "settings.json missing or statusLine not configured (optional if --no-statusline)"
+    if os.path.isfile(settings_p):
+        try:
+            with open(settings_p, "r", encoding="utf-8") as fh:
+                sdata = json.load(fh)
+            sl_obj = sdata.get("statusLine") if isinstance(sdata, dict) else None
+            if isinstance(sl_obj, dict) and str(sl_obj.get("command") or "").strip():
+                sl_toks = _split_cmd_tokens(str(sl_obj["command"]))
+                sl_py = sl_toks[0] if sl_toks else ""
+                sl_script = _extract_script_arg(sl_toks)
+                if "statusline.py" in str(sl_obj["command"]):
+                    if _runner_exists(sl_py) and sl_script and os.path.isfile(sl_script):
+                        sl_ok = True
+                        sl_detail = f"wired -> {sl_script}"
+                    else:
+                        sl_detail = f"broken statusLine command (runner_ok={_runner_exists(sl_py)}, script='{sl_script}')"
+                else:
+                    sl_ok = True
+                    sl_detail = f"custom statusLine configured ({sl_py})"
+            else:
+                sl_detail = "statusLine key not configured in antigravity-cli/settings.json"
+        except Exception as exc:
+            sl_detail = f"invalid settings.json: {exc}"
+    checks.append(("statusLine wiring (antigravity-cli/settings.json)", sl_ok, sl_detail))
 
     agy_names = ("agy.exe", "agy.cmd", "agy.bat", "agy") if os.name == "nt" else ("agy", "agy.exe")
     agy_path = next(
@@ -188,12 +297,19 @@ def _cmd_doctor(argv: list[str]) -> int:
             checks.append(("token_guard.py PreToolUse fail-open smoke test", False, str(exc)))
 
     failed = 0
+    passed = 0
+    warnings = 0
     rows = []
     for label, ok, detail in checks:
-        status = "PASS" if ok else "WARN"
-        if not ok and label.startswith(("Python", "File:", "hooks.json", "token_guard")):
+        if ok:
+            status = "PASS"
+            passed += 1
+        elif label.startswith(("Python", "File:", "hooks.json", "token_guard")):
             status = "FAIL"
             failed += 1
+        else:
+            status = "WARN"
+            warnings += 1
         rows.append({"label": label, "status": status, "ok": ok, "detail": detail})
 
     tuning: list[str] = []
@@ -213,14 +329,22 @@ def _cmd_doctor(argv: list[str]) -> int:
         if not tuning:
             tuning.append("Your setup is well-tuned; keep using `atg handoff` before long breaks.")
     if args.as_json:
-        out_doc = {"version": ATG_VERSION, "healthy": failed == 0, "passed": len(checks) - failed, "total": len(checks), "failures": failed, "checks": rows}
+        out_doc = {
+            "version": ATG_VERSION,
+            "healthy": failed == 0,
+            "passed": passed,
+            "warnings": warnings,
+            "total": len(checks),
+            "failures": failed,
+            "checks": rows,
+        }
         if args.tune: out_doc["tuning"] = tuning
         print(json.dumps(out_doc, indent=2))
         return 0 if failed == 0 else 1
     print("=== Antigravity Token Guard Doctor ===")
     for r in rows:
         print(f"  [{r['status']}] {r['label']} ({r['detail']})")
-    print(f"\nDoctor summary: {len(checks) - failed}/{len(checks)} core checks healthy, {failed} failure(s).")
+    print(f"\nDoctor summary: {passed}/{len(checks)} passed, {warnings} warning(s), {failed} failure(s).")
     if args.tune:
         print("\nPersonalized Tuning Recommendations:")
         for tip in tuning: print(f"  * {tip}")
@@ -425,7 +549,7 @@ def _print_help() -> None:
         "  outline       Fast [Lstart-Lend] symbol/structure outliner for large files & --git-diff\n"
         "  run           Lossless bounded command runner with ANSI-safe spill-to-file & error snippets\n"
         "  handoff       Generate a zero-LLM-token <=30-line HANDOFF.md for fresh-thread resume\n"
-        "  audit-prefix  Audit static prefix bloat (GEMINI.md, rules, skills, MCP schemas)\n"
+        "  audit-prefix  Audit static prefix bloat (GEMINI.md, rules, skills, MCP schemas) (--surface, --json)\n"
         "  profile       Save & switch lean MCP config profiles (list, save, use, show)\n"
         "  watch         Zero-token prompt-cache TTL watcher with optional desktop alerts (--notify)\n"
         "  compact       Silent idle conversation compactor (--dry-run, --status [--json])\n"

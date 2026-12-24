@@ -107,7 +107,21 @@ def _collect_mcp_servers(mcp_path: str) -> list[dict]:
     return out
 
 
-def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
+def _merge_session_mcp_servers(surface_servers: list[dict], workspace_servers: list[dict]) -> list[dict]:
+    """Combine surface and workspace MCP servers for one session, deduplicating by name (workspace overrides)."""
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for srv in (*surface_servers, *workspace_servers):
+        name = str(srv.get("name") or "")
+        if not name:
+            continue
+        if name not in merged:
+            order.append(name)
+        merged[name] = srv
+    return [merged[n] for n in order]
+
+
+def audit_prefix(workspace: str = "", g_root: str | None = None, surface: str | None = None) -> dict:
     root = g_root or gemini_root()
     ws = os.path.abspath(workspace) if workspace else os.getcwd()
 
@@ -140,27 +154,57 @@ def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
             st["kind"] = kind
             file_items.append(st)
 
-    mcp_paths = [
+    file_tokens = sum(it["est_tokens"] for it in file_items)
+    rule_cap_violations = sum(1 for it in file_items if it.get("exceeds_rule_cap"))
+
+    ws_mcp_paths = [
         os.path.join(ws, ".mcp.json"),
         os.path.join(ws, "mcp_config.json"),
     ]
-    for surf in SURFACE_DIRS:
-        mcp_paths.append(os.path.join(root, surf, "mcp_config.json"))
-
-    mcp_seen: set[str] = set()
-    mcp_servers: list[dict] = []
-    for mp in mcp_paths:
+    ws_seen: set[str] = set()
+    workspace_mcp: list[dict] = []
+    for mp in ws_mcp_paths:
         norm = os.path.normcase(os.path.abspath(mp))
-        if norm in mcp_seen:
+        if norm in ws_seen:
             continue
-        mcp_seen.add(norm)
-        mcp_servers.extend(_collect_mcp_servers(mp))
+        ws_seen.add(norm)
+        workspace_mcp.extend(_collect_mcp_servers(mp))
 
-    file_tokens = sum(it["est_tokens"] for it in file_items)
-    rule_cap_violations = sum(1 for it in file_items if it.get("exceeds_rule_cap"))
+    target_surfaces = (surface,) if surface else SURFACE_DIRS
+    surfaces_breakdown: dict[str, dict] = {}
+    for surf in target_surfaces:
+        surf_path = os.path.join(root, surf, "mcp_config.json")
+        surf_norm = os.path.normcase(os.path.abspath(surf_path))
+        surf_raw = [] if surf_norm in ws_seen else _collect_mcp_servers(surf_path)
+        session_srvs = _merge_session_mcp_servers(surf_raw, workspace_mcp)
+        enabled_srvs = [m for m in session_srvs if not m["disabled"]]
+        s_mcp_tokens = sum(m["est_schema_tokens"] for m in enabled_srvs)
+        surfaces_breakdown[surf] = {
+            "surface": surf,
+            "mcp_config": surf_path if os.path.isfile(surf_path) else "",
+            "mcp_servers": session_srvs,
+            "enabled_mcp_count": len(enabled_srvs),
+            "mcp_est_tokens": s_mcp_tokens,
+            "total_prefix_est_tokens": file_tokens + s_mcp_tokens,
+        }
+
+    if surface:
+        active_surface = surface
+    else:
+        active_surface = max(
+            target_surfaces,
+            key=lambda s: (
+                surfaces_breakdown[s]["mcp_est_tokens"],
+                surfaces_breakdown[s]["enabled_mcp_count"],
+                len(surfaces_breakdown[s]["mcp_servers"]),
+            ),
+        )
+
+    active_info = surfaces_breakdown[active_surface]
+    mcp_servers = active_info["mcp_servers"]
     enabled_mcp = [m for m in mcp_servers if not m["disabled"]]
-    mcp_tokens = sum(m["est_schema_tokens"] for m in enabled_mcp)
-    total_prefix_tokens = file_tokens + mcp_tokens
+    mcp_tokens = active_info["mcp_est_tokens"]
+    total_prefix_tokens = active_info["total_prefix_est_tokens"]
 
     recommendations: list[str] = []
     for it in file_items:
@@ -178,11 +222,11 @@ def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
             )
     if len(enabled_mcp) >= 4:
         recommendations.append(
-            f"{len(enabled_mcp)} enabled MCP servers (~{mcp_tokens:,d} est. schema tok). Use `atg profile save/use minimal` to disable unused servers per task."
+            f"[{active_surface}] {len(enabled_mcp)} enabled MCP servers (~{mcp_tokens:,d} est. schema tok). Use `atg profile save/use minimal --surface {active_surface}` to disable unused servers per task."
         )
     if total_prefix_tokens >= 12_000:
         recommendations.append(
-            f"Total estimated static prefix is ~{total_prefix_tokens:,d} tok paid on every cold miss; keeping prefix <8k saves ~{(total_prefix_tokens - 8000):,d} tok per cold miss."
+            f"[{active_surface}] Total estimated static prefix is ~{total_prefix_tokens:,d} tok paid on every cold miss; keeping prefix <8k saves ~{(total_prefix_tokens - 8000):,d} tok per cold miss."
         )
     if not recommendations:
         recommendations.append("Static prefix looks lean and cache-friendly.")
@@ -190,8 +234,10 @@ def audit_prefix(workspace: str = "", g_root: str | None = None) -> dict:
     return {
         "gemini_home": root,
         "workspace": ws,
+        "surface": active_surface,
         "files": file_items,
         "mcp_servers": mcp_servers,
+        "surfaces": surfaces_breakdown,
         "totals": {
             "file_count": len(file_items),
             "file_est_tokens": file_tokens,
@@ -211,25 +257,44 @@ def cmd_audit_prefix(argv: list[str]) -> int:
         description="Audit static prompt-prefix token overhead (GEMINI.md, rules, skills, MCP schemas)",
     )
     parser.add_argument("--workspace", default="", help="Workspace directory to inspect (default: cwd)")
+    parser.add_argument(
+        "--surface",
+        default=None,
+        choices=SURFACE_DIRS,
+        help="Audit a specific Antigravity surface (default: highest-token surface)",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = parser.parse_args(argv)
 
-    rep = audit_prefix(workspace=args.workspace)
+    rep = audit_prefix(workspace=args.workspace, surface=args.surface)
     if args.as_json:
         print(json.dumps(rep, indent=2))
         return 0
 
     tot = rep["totals"]
-    print("=== Antigravity Prefix-Bloat & MCP Schema Audit ===")
+    active_surf = rep.get("surface", "antigravity")
+    print(f"=== Antigravity Prefix-Bloat & MCP Schema Audit (surface: {active_surf}) ===")
     print(f"  Static files ({tot['file_count']:2d})      : ~{tot['file_est_tokens']:,d} est. tokens")
     for it in rep["files"]:
         warn = f"  [WARN: {', '.join(it['warnings'])}]" if it["warnings"] else ""
         print(f"    - [{it['kind']:19s}] {it['path']} ({it['lines']}L, ~{it['est_tokens']:,d} tok){warn}")
 
-    print(f"  Enabled MCPs ({tot['enabled_mcp_count']:2d})      : ~{tot['mcp_est_tokens']:,d} est. schema tokens")
+    print(f"  Enabled MCPs ({tot['enabled_mcp_count']:2d})      : ~{tot['mcp_est_tokens']:,d} est. schema tokens ({active_surf})")
     for m in rep["mcp_servers"]:
         st = "disabled" if m["disabled"] else f"~{m['est_schema_tokens']:,d} tok"
         print(f"    - {m['name']:22s} {st:14s} ({m['source']})")
+
+    multi_surfs = [
+        (s_name, s_info)
+        for s_name, s_info in (rep.get("surfaces") or {}).items()
+        if s_info.get("enabled_mcp_count", 0) > 0
+    ]
+    if len(multi_surfs) > 1:
+        print("  Per-surface MCP subtotals:")
+        for s_name, s_info in multi_surfs:
+            print(
+                f"    - {s_name:16s}: {s_info['enabled_mcp_count']:2d} enabled (~{s_info['mcp_est_tokens']:,d} tok; total prefix ~{s_info['total_prefix_est_tokens']:,d} tok)"
+            )
 
     print(f"\n  TOTAL STATIC PREFIX    : ~{tot['total_prefix_est_tokens']:,d} est. tokens / cold miss")
     print("\nRecommendations:")

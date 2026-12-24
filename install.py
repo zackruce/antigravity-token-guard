@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -49,14 +50,44 @@ def _backup_path(dst: str) -> str:
     return f"{dst}.bak.{ts}"
 
 
+def _quote_cmd_path(path: str) -> str:
+    if os.name == "nt":
+        return f'"{path}"'
+    return shlex.quote(path)
+
+
 def _quoted_python_exe() -> str:
-    return f'"{os.path.abspath(sys.executable)}"'
+    return _quote_cmd_path(os.path.abspath(sys.executable))
 
 
-def _copy_file(src: str, dst: str, backup: bool = False) -> None:
+def _is_token_guard_gemini_md(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(4096)
+    except OSError:
+        return False
+    markers = (
+        "# Global Token-Preservation Rules",
+        "Antigravity Token Guard",
+        "token_guard.py",
+        "outline.py",
+        "run_bounded.py",
+    )
+    return any(m in content for m in markers)
+
+
+def _statusline_backup_path(gemini_root: str) -> str:
+    return os.path.join(gemini_root, "antigravity-cli", "settings.statusline.bak.orig.json")
+
+
+def _copy_file(src: str, dst: str, backup: bool = False, preserve_orig: bool = False) -> None:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if backup and os.path.isfile(dst):
         try:
+            if preserve_orig:
+                orig_bak = f"{dst}.bak.orig"
+                if not os.path.exists(orig_bak) and not _is_token_guard_gemini_md(dst):
+                    shutil.copy2(dst, orig_bak)
             with open(src, "rb") as f_src, open(dst, "rb") as f_dst:
                 if f_src.read() != f_dst.read():
                     shutil.copy2(dst, _backup_path(dst))
@@ -69,7 +100,7 @@ def _localize_hook_commands(hook_group: dict, gemini_root: str) -> dict:
     """Resolve hook commands to absolute Python executable and absolute token_guard.py path."""
     data = json.loads(json.dumps(hook_group))
     tg_abs = os.path.abspath(os.path.join(gemini_root, "bin", "token_guard.py"))
-    resolved_cmd = f'{_quoted_python_exe()} "{tg_abs}"'
+    resolved_cmd = f"{_quoted_python_exe()} {_quote_cmd_path(tg_abs)}"
     for entry in data.get("PreInvocation", []):
         if isinstance(entry, dict) and "token_guard.py" in str(entry.get("command") or ""):
             entry["command"] = resolved_cmd
@@ -114,8 +145,21 @@ def _configure_statusline(gemini_root: str) -> None:
         except Exception:
             shutil.copy2(settings_path, _backup_path(settings_path))
 
+    sl_bak = _statusline_backup_path(gemini_root)
+    existing_sl = data.get("statusLine")
+    if existing_sl is not None and not os.path.exists(sl_bak):
+        is_tg_sl = (
+            isinstance(existing_sl, dict)
+            and "statusline.py" in str(existing_sl.get("command") or "")
+        )
+        if not is_tg_sl:
+            try:
+                atomic_write_json(sl_bak, existing_sl, indent=2)
+            except OSError:
+                pass
+
     sl_path = os.path.abspath(os.path.join(gemini_root, "antigravity-cli", "statusline.py"))
-    cmd = f'{_quoted_python_exe()} "{sl_path}"'
+    cmd = f"{_quoted_python_exe()} {_quote_cmd_path(sl_path)}"
 
     data["statusLine"] = {
         "type": "command",
@@ -127,7 +171,7 @@ def _configure_statusline(gemini_root: str) -> None:
 
 
 def _install_schedule(gemini_root: str) -> None:
-    script = os.path.join(gemini_root, "bin", "idle_compact.py")
+    script = os.path.abspath(os.path.join(gemini_root, "bin", "idle_compact.py"))
     if os.name == "nt":
         pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         runner = pyw if os.path.isfile(pyw) else sys.executable
@@ -141,8 +185,7 @@ def _install_schedule(gemini_root: str) -> None:
         out = proc.stdout.decode("utf-8", errors="replace").strip()
         print(f"Windows Scheduled Task setup (rc={proc.returncode}): {out}")
     else:
-        py = os.path.abspath(sys.executable)
-        cron_line = f'*/15 * * * * "{py}" "{script}" >/dev/null 2>&1'
+        cron_line = f"*/15 * * * * {_quoted_python_exe()} {_quote_cmd_path(script)} >/dev/null 2>&1"
         print("Add this line to your crontab (`crontab -e`) for silent 15-minute idle compaction:")
         print(f"  {cron_line}")
 
@@ -228,7 +271,7 @@ def _install_experimental(target: str) -> None:
                             for entry in entries:
                                 if isinstance(entry, dict) and str(entry.get("command") or "").startswith("atg-fast "):
                                     suffix = str(entry["command"])[len("atg-fast "):]
-                                    entry["command"] = f'"{abs_bin}" {suffix}'
+                                    entry["command"] = f"{_quote_cmd_path(abs_bin)} {suffix}"
             atomic_write_json(hooks_p, hdata, indent=2)
 
         mcp_p = os.path.join(plugin_dst, "mcp_config.json")
@@ -285,6 +328,7 @@ def _uninstall(gemini_root: str) -> int:
             print(f"Warning: could not update {hooks_p}: {exc}", file=sys.stderr)
 
     settings_p = os.path.join(gemini_root, "antigravity-cli", "settings.json")
+    sl_bak = _statusline_backup_path(gemini_root)
     if os.path.isfile(settings_p):
         try:
             with open(settings_p, "r", encoding="utf-8") as fh:
@@ -294,9 +338,21 @@ def _uninstall(gemini_root: str) -> int:
                 and isinstance(sdata.get("statusLine"), dict)
                 and "statusline.py" in str(sdata["statusLine"].get("command") or "")
             ):
-                sdata.pop("statusLine", None)
-                atomic_write_json(settings_p, sdata, indent=2)
-                print("Removed Token Guard statusLine from antigravity-cli/settings.json.")
+                if os.path.isfile(sl_bak):
+                    try:
+                        with open(sl_bak, "r", encoding="utf-8") as bfh:
+                            sdata["statusLine"] = json.load(bfh)
+                        atomic_write_json(settings_p, sdata, indent=2)
+                        os.remove(sl_bak)
+                        print("Restored previous statusLine in antigravity-cli/settings.json.")
+                    except Exception:
+                        sdata.pop("statusLine", None)
+                        atomic_write_json(settings_p, sdata, indent=2)
+                        print("Removed Token Guard statusLine from antigravity-cli/settings.json.")
+                else:
+                    sdata.pop("statusLine", None)
+                    atomic_write_json(settings_p, sdata, indent=2)
+                    print("Removed Token Guard statusLine from antigravity-cli/settings.json.")
         except Exception as exc:
             print(f"Warning: could not update {settings_p}: {exc}", file=sys.stderr)
 
@@ -314,18 +370,23 @@ def _uninstall(gemini_root: str) -> int:
             pass
 
     gem_md = os.path.join(gemini_root, "GEMINI.md")
-    bak_candidates = sorted(
-        glob.glob(gem_md + ".bak*"),
-        key=lambda p: os.path.getmtime(p),
-        reverse=True,
-    )
-    if bak_candidates:
-        latest_bak = bak_candidates[0]
-        shutil.move(latest_bak, gem_md)
-        print(f"Restored previous GEMINI.md from {os.path.basename(latest_bak)}.")
-    elif os.path.isfile(gem_md):
-        os.remove(gem_md)
-        removed += 1
+    orig_bak = gem_md + ".bak.orig"
+    if os.path.isfile(orig_bak):
+        shutil.move(orig_bak, gem_md)
+        print(f"Restored pre-install GEMINI.md from {os.path.basename(orig_bak)}.")
+    else:
+        bak_candidates = sorted(
+            glob.glob(gem_md + ".bak*"),
+            key=lambda p: os.path.getmtime(p),
+        )
+        non_tg_baks = [p for p in bak_candidates if not _is_token_guard_gemini_md(p)]
+        if non_tg_baks:
+            oldest_bak = non_tg_baks[0]
+            shutil.move(oldest_bak, gem_md)
+            print(f"Restored previous GEMINI.md from {os.path.basename(oldest_bak)}.")
+        elif os.path.isfile(gem_md):
+            os.remove(gem_md)
+            removed += 1
 
     print(f"Uninstall complete ({removed} file(s) removed).")
     return 0
@@ -352,7 +413,12 @@ def main() -> int:
 
     print(f"Installing Antigravity Token Guard into {target} ({platform.system()})...")
 
-    _copy_file(os.path.join(REPO_ROOT, "GEMINI.md"), os.path.join(target, "GEMINI.md"), backup=True)
+    _copy_file(
+        os.path.join(REPO_ROOT, "GEMINI.md"),
+        os.path.join(target, "GEMINI.md"),
+        backup=True,
+        preserve_orig=True,
+    )
     for script in BIN_SCRIPTS:
         _copy_file(os.path.join(REPO_ROOT, "bin", script), os.path.join(target, "bin", script))
     _copy_file(

@@ -1982,6 +1982,581 @@ def test_p1_security_reliability_ux(tmp_dir: str) -> None:
             os.environ["PATH"] = old_path
 
 
+def test_p2_bundled_improvements(tmp_dir: str) -> None:
+    print("\n=== 3D. P2 HOOKS, HUD, CLI & INSTALLER REGRESSION SUITE ===")
+    if BIN_DIR not in sys.path:
+        sys.path.insert(0, BIN_DIR)
+
+    import importlib.util
+    import stat
+    import outline as ol_mod
+    import token_guard as tg_mod
+    import prefix_audit as pa_mod
+    import handoff as ho_mod
+
+    sl_mod = None
+    if os.path.isfile(STATUSLINE_PY):
+        _sl_spec = importlib.util.spec_from_file_location("atg_statusline_mod", STATUSLINE_PY)
+        if _sl_spec and _sl_spec.loader:
+            sl_mod = importlib.util.module_from_spec(_sl_spec)
+            _sl_spec.loader.exec_module(sl_mod)
+
+    atg_py = os.path.join(BIN_DIR, "atg.py")
+    repo_root = os.path.dirname(BIN_DIR)
+    install_py = os.path.join(repo_root, "install.py")
+    install_sh = os.path.join(repo_root, "install.sh")
+
+    # --- P2-1: Live HUD cache-collapse streaks, EMA runway & one-shot UI handoff tip ---
+    g_p2_hud = os.path.join(tmp_dir, "g_p2_hud")
+    os.makedirs(os.path.join(g_p2_hud, "cache"), exist_ok=True)
+    os.makedirs(os.path.join(g_p2_hud, "logs"), exist_ok=True)
+    tr_hud = os.path.join(g_p2_hud, "logs", "transcript.jsonl")
+    now_dt = datetime.now(timezone.utc)
+
+    def _hud_iso(sec_ago: int) -> str:
+        return (now_dt - timedelta(seconds=sec_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _run_hud_turn(in_t: int, ca_t: int, sec_ago: int, conv: str = "__p2_hud__") -> dict:
+        with open(tr_hud, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "input_tokens": in_t,
+                "cache_read_tokens": ca_t,
+                "model": "claude-sonnet",
+                "created_at": _hud_iso(sec_ago),
+            }) + "\n")
+        hud_state = os.path.join(g_p2_hud, "cache", "token_guard_state.json")
+        res, _, _ = run_hook(
+            {"hookEventName": "PreInvocation", "conversationId": conv, "transcriptPath": tr_hud},
+            env_extra={"GEMINI_HOME": g_p2_hud, "ATG_STATE": hud_state, "TOKEN_GUARD_STATE": hud_state},
+        )
+        return res
+
+    # Turn 1: cold miss #1 (50k)
+    r_c1 = _run_hud_turn(50_000, 0, 30)
+    # Turn 2: cold miss #2 (60k) -> triggers one-shot UI-only handoff tip (0 model tokens)
+    r_c2 = _run_hud_turn(60_000, 0, 20)
+    # Turn 3: cold miss #3 (70k) -> must NOT re-emit handoff tip
+    r_c3 = _run_hud_turn(70_000, 0, 10)
+    # Inspect state & statusline before recovery
+    conv_digest = hashlib.sha256("__p2_hud__".encode("utf-8")).hexdigest()[:16]
+    conv_state_file = os.path.join(g_p2_hud, "cache", f"conv_{conv_digest}.json")
+    st_c3 = json.loads(open(conv_state_file, "r", encoding="utf-8").read())
+    sl_from_state = ""
+    if sl_mod is not None:
+        hud_state = os.path.join(g_p2_hud, "cache", "token_guard_state.json")
+        saved_env = {k: os.environ.get(k) for k in ("GEMINI_HOME", "ATG_STATE", "TOKEN_GUARD_STATE")}
+        try:
+            os.environ["GEMINI_HOME"] = g_p2_hud
+            os.environ["ATG_STATE"] = hud_state
+            os.environ["TOKEN_GUARD_STATE"] = hud_state
+            sl_from_state = sl_mod.format_statusline({"context_tokens": 70_000, "conversation_id": "__p2_hud__"})
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    # Turn 4: cache hit (resets consecutive_cold_misses to 0)
+    _run_hud_turn(5_000, 75_000, 5)
+    st_c4 = json.loads(open(conv_state_file, "r", encoding="utf-8").read())
+    c2_sm = (r_c2.get("injectSteps") or [{}])[0].get("systemMessage", {})
+    c2_md = (c2_sm.get("metadata") or {}).get("user_markdown", "")
+    check(
+        "P2-1: Cold-miss streak increments, fires single UI-only handoff tip, renders HUD badge & resets on hit",
+        r_c1 == {}
+        and c2_sm.get("systemMessage") == ""
+        and "atg handoff" in c2_md
+        and "[collapse:2x]" in c2_md
+        and r_c3 == {}
+        and st_c3.get("consecutive_cold_misses") == 3
+        and (sl_mod is None or "[collapse:3x]" in sl_from_state)
+        and st_c4.get("consecutive_cold_misses") == 0,
+        f"c2={c2_md[:80]} c3={r_c3} sl={sl_from_state} st4={st_c4.get('consecutive_cold_misses')}",
+    )
+
+    # EMA delta_tok/turn runway (4 turns growing +25k/turn towards 200k -> ~2t remaining)
+    _run_hud_turn(2_000, 73_000, 40, conv="__p2_runway__")
+    _run_hud_turn(2_000, 98_000, 30, conv="__p2_runway__")
+    _run_hud_turn(2_000, 123_000, 20, conv="__p2_runway__")
+    _run_hud_turn(2_000, 148_000, 10, conv="__p2_runway__")
+    rw_digest = hashlib.sha256("__p2_runway__".encode("utf-8")).hexdigest()[:16]
+    st_rw = json.loads(open(os.path.join(g_p2_hud, "cache", f"conv_{rw_digest}.json"), "r", encoding="utf-8").read())
+    sl_rw = sl_mod.format_statusline({"context_tokens": 150_000, "consecutive_cold_misses": 2, "est_turns_remaining": 2}) if sl_mod is not None else "[collapse:2x] ~2t"
+    sl_rw_c = sl_mod.format_statusline({"context_tokens": 150_000, "consecutive_cold_misses": 2, "est_turns_remaining": 2}, compact=True) if sl_mod is not None else "[collapse:2x] ~2t"
+    check(
+        "P2-1: 3-turn EMA runway computes est_turns_remaining & statusline renders [collapse:2x] and ~2t",
+        st_rw.get("ema_delta_tok") == 25_000.0
+        and st_rw.get("est_turns_remaining") == 2
+        and "[collapse:2x]" in sl_rw
+        and "~2t" in sl_rw
+        and "[collapse:2x]" in sl_rw_c
+        and "~2t" in sl_rw_c,
+        f"ema={st_rw.get('ema_delta_tok')} est={st_rw.get('est_turns_remaining')} sl={sl_rw}",
+    )
+
+    # --- P2-2: Fail-open atg-fast native fast-path in outline.py ---
+    if os.name != "nt":
+        big_fast_py = os.path.join(tmp_dir, "big_fast.py")
+        with open(big_fast_py, "w", encoding="utf-8") as fh:
+            fh.write("def py_real_fn():\n" + ("    x = 1\n" * 1200) + "    return x\n")
+        mock_ok = os.path.join(tmp_dir, "mock_atg_fast_ok.sh")
+        with open(mock_ok, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho '=== big_fast.py (1202 lines, 1 symbols) ==='\necho '[L1-L1202] fn     def fast_mock_fn()'\n")
+        os.chmod(mock_ok, 0o755)
+        mock_fail = os.path.join(tmp_dir, "mock_atg_fast_fail.sh")
+        with open(mock_fail, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(mock_fail, 0o755)
+        mock_slow = os.path.join(tmp_dir, "mock_atg_fast_slow.sh")
+        with open(mock_slow, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nsleep 1\n")
+        os.chmod(mock_slow, 0o755)
+
+        p_ok = subprocess.run(
+            [sys.executable, OUTLINE_PY, big_fast_py],
+            env=dict(os.environ, ATG_FAST_BIN=mock_ok, ATG_USE_FAST="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        p_optout = subprocess.run(
+            [sys.executable, OUTLINE_PY, big_fast_py],
+            env=dict(os.environ, ATG_FAST_BIN=mock_ok, ATG_USE_FAST="0"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        p_fail = subprocess.run(
+            [sys.executable, OUTLINE_PY, big_fast_py],
+            env=dict(os.environ, ATG_FAST_BIN=mock_fail, ATG_USE_FAST="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        t0_slow = time.monotonic()
+        p_slow = subprocess.run(
+            [sys.executable, OUTLINE_PY, big_fast_py],
+            env=dict(os.environ, ATG_FAST_BIN=mock_slow, ATG_USE_FAST="1"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        dt_slow = time.monotonic() - t0_slow
+        check(
+            "P2-2: outline.py delegates >=8KiB files to atg-fast and fails open on ATG_USE_FAST=0, exit!=0, and timeout",
+            p_ok.returncode == 0 and "fast_mock_fn" in p_ok.stdout.decode("utf-8", errors="replace")
+            and p_optout.returncode == 0 and "py_real_fn" in p_optout.stdout.decode("utf-8", errors="replace")
+            and p_fail.returncode == 0 and "py_real_fn" in p_fail.stdout.decode("utf-8", errors="replace")
+            and p_slow.returncode == 0 and "py_real_fn" in p_slow.stdout.decode("utf-8", errors="replace")
+            and dt_slow < 0.9,
+            f"dt_slow={dt_slow:.2f}s",
+        )
+
+    # --- P2-3: Spill log permissions, conv_id validation & POSIX quoting ---
+    p_sp = subprocess.run(
+        [sys.executable, RUN_BOUNDED, "--", sys.executable, "-c", "print('a'*20000)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    sp_out = p_sp.stdout.decode("utf-8", errors="replace")
+    m_sp = re.search(r"Output spilled to (.+?) \(", sp_out)
+    sp_perm_ok = False
+    if m_sp and os.path.isfile(m_sp.group(1)):
+        sp_file = m_sp.group(1)
+        sp_dir = os.path.dirname(sp_file)
+        if os.name == "nt":
+            sp_perm_ok = True
+        else:
+            sp_perm_ok = (
+                stat.S_IMODE(os.stat(sp_dir).st_mode) == 0o700
+                and stat.S_IMODE(os.stat(sp_file).st_mode) == 0o600
+                and ho_mod._find_recent_spill_log() != ""
+            )
+        try:
+            os.remove(sp_file)
+        except OSError:
+            pass
+    check("P2-3: run_bounded creates 0o700 per-user spill dir & 0o600 spill files readable by handoff", sp_perm_ok)
+
+    # conv_id traversal rejection
+    tr_esc = tg_mod._resolve_transcript_candidates("", conv_id="../../etc")
+    ho_esc = ho_mod._find_latest_conversation(tmp_dir, conv_id="../escape")
+    check(
+        "P2-3: conv_id traversal rejected in token_guard & handoff",
+        tr_esc == [] and ho_esc == ("", "", ""),
+        f"tg={tr_esc} ho={ho_esc}",
+    )
+
+    # POSIX shlex.quote safety for paths with $(id) and spaces
+    if os.name != "nt" and os.path.isfile(install_py):
+        spec = importlib.util.spec_from_file_location("atg_install_mod", install_py)
+        inst_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst_mod)
+        tricky_dir = os.path.join(tmp_dir, "dir $(id) space")
+        loc = inst_mod._localize_hook_commands(
+            {"PreInvocation": [{"command": "python token_guard.py"}], "PreToolUse": [{"hooks": [{"command": "python token_guard.py"}]}]},
+            tricky_dir,
+        )
+        q_cmd = loc["PreInvocation"][0]["command"]
+        check(
+            "P2-3: install.py quotes POSIX paths containing $(id) and spaces safely with single quotes",
+            "'/tmp/" in q_cmd and '"$(id)"' not in q_cmd and "$(id)" in q_cmd and f"'{os.path.abspath(os.path.join(tricky_dir, 'bin', 'token_guard.py'))}'" in q_cmd,
+            q_cmd,
+        )
+
+    # --- P2-4: Per-surface MCP prefix audit ---
+    g_surf = os.path.join(tmp_dir, "g_p2_surf")
+    ws_surf = os.path.join(tmp_dir, "ws_p2_surf")
+    os.makedirs(ws_surf, exist_ok=True)
+    for s_name in ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp"):
+        os.makedirs(os.path.join(g_surf, s_name), exist_ok=True)
+        with open(os.path.join(g_surf, s_name, "mcp_config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {"serena": {"command": "serena"}, "github": {"command": "gh"}}}, fh)
+    rep_all = pa_mod.audit_prefix(workspace=ws_surf, g_root=g_surf)
+    # Workspace override disables github -> only serena (1160 tok) should remain
+    with open(os.path.join(ws_surf, ".mcp.json"), "w", encoding="utf-8") as fh:
+        json.dump({"mcpServers": {"github": {"command": "gh", "disabled": True}}}, fh)
+    rep_ovr = pa_mod.audit_prefix(workspace=ws_surf, g_root=g_surf, surface="antigravity-cli")
+    check(
+        "P2-4: prefix_audit scopes MCP totals per surface (7,660 not 30,640), deduplicates workspace overrides & supports --surface",
+        rep_all["totals"]["enabled_mcp_count"] == 2
+        and rep_all["totals"]["mcp_est_tokens"] == 7660
+        and len(rep_all.get("surfaces", {})) == 4
+        and not any("enabled MCP servers" in r for r in rep_all["recommendations"])
+        and rep_ovr["surface"] == "antigravity-cli"
+        and rep_ovr["totals"]["enabled_mcp_count"] == 1
+        and rep_ovr["totals"]["mcp_est_tokens"] == 1160,
+        f"all={rep_all['totals']} ovr={rep_ovr['totals']}",
+    )
+
+    # --- P2-5: Outline git-diff root/multi-symbol/deleted, markdown fences, block comments & TS methods ---
+    gd_repo = os.path.join(tmp_dir, "p2_gd_repo")
+    gd_sub = os.path.join(gd_repo, "pkg", "sub")
+    os.makedirs(gd_sub, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=gd_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=gd_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=gd_repo, check=True)
+    gd_py = os.path.join(gd_sub, "mod.py")
+    gd_del = os.path.join(gd_repo, "obsolete.py")
+    with open(gd_py, "w", encoding="utf-8") as fh:
+        fh.write("def func_a():\n    return 1\ndef func_b():\n    return 2\n")
+    with open(gd_del, "w", encoding="utf-8") as fh:
+        fh.write("def gone():\n    return 0\n")
+    subprocess.run(["git", "add", "."], cwd=gd_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=gd_repo, check=True)
+    # Single hunk spanning both func_a and func_b + delete obsolete.py
+    with open(gd_py, "w", encoding="utf-8") as fh:
+        fh.write("def func_a():\n    return 10\ndef func_b():\n    return 20\n")
+    os.remove(gd_del)
+    gd_res = ol_mod.outline_git_diff(cwd=gd_sub)
+    mod_entry = next((f for f in gd_res["files"] if f["file"].endswith("mod.py")), {})
+    del_entry = next((f for f in gd_res["files"] if f["file"].endswith("obsolete.py")), {})
+    check(
+        "P2-5: outline_git_diff resolves repo root from subdir, collects all overlapping symbols & labels deleted files",
+        any("func_a" in s for s in mod_entry.get("symbols", []))
+        and any("func_b" in s for s in mod_entry.get("symbols", []))
+        and del_entry.get("deleted") is True
+        and "(deleted file)" in del_entry.get("symbols", [])
+        and "L0-L0" not in str(del_entry),
+        f"mod={mod_entry.get('symbols')} del={del_entry}",
+    )
+
+    md_lines = [
+        "# Real Heading",
+        "```bash",
+        "# Not a heading inside backticks",
+        "```",
+        "~~~python",
+        "## Also not a heading inside tildes",
+        "~~~",
+        "## Second Real Heading",
+    ]
+    md_out = ol_mod.outline_markdown(md_lines)
+    ts_file = os.path.join(tmp_dir, "Service.ts")
+    ts_body = (
+        "/*\n"
+        "function commentedOut() {}\n"
+        "*/\n"
+        "export class UserService {\n"
+        "  async fetchUser(id: string): Promise<void> {\n"
+        "    if (id) {\n"
+        "      for (let i = 0; i < 1; i++) {}\n"
+        "    }\n"
+        + ("    const pad = 1;\n" * 180)
+        + "  }\n"
+        "  private saveUser(id: string): void {\n"
+        "    while (false) {}\n"
+        + ("    const pad2 = 2;\n" * 180)
+        + "  }\n"
+        "}\n"
+    )
+    with open(ts_file, "w", encoding="utf-8") as fh:
+        fh.write(ts_body)
+    ts_rec = ol_mod._build_outline_record(ts_file)
+    ts_items = ts_rec["items"] if ts_rec else []
+    ts_inline = tg_mod._try_inline_outline(ts_file)
+    check(
+        "P2-5: outline skips markdown fences & block comments, outlines TS class methods & restores inline auto-outline",
+        len(md_out) == 2
+        and not any("Not a heading" in x or "Also not" in x for x in md_out)
+        and not any("commentedOut" in x for x in ts_items)
+        and any("fetchUser" in x for x in ts_items)
+        and any("saveUser" in x for x in ts_items)
+        and not any("if (" in x or "for (" in x or "while (" in x for x in ts_items)
+        and ts_inline is not None,
+        f"md={md_out} ts={ts_items}",
+    )
+
+    # --- P2-6: Pre-install backups for GEMINI.md & custom statusLine + install.sh Python guard ---
+    if os.path.isfile(install_py):
+        inst_target = os.path.join(tmp_dir, "p2_inst_target")
+        os.makedirs(os.path.join(inst_target, "antigravity-cli"), exist_ok=True)
+        with open(os.path.join(inst_target, "GEMINI.md"), "w", encoding="utf-8") as fh:
+            fh.write("# My Personal Rules\n")
+        custom_sl = {"type": "command", "command": "my-custom-hud --color", "enabled": True}
+        with open(os.path.join(inst_target, "antigravity-cli", "settings.json"), "w", encoding="utf-8") as fh:
+            json.dump({"statusLine": custom_sl, "theme": "dark"}, fh)
+        # First install
+        subprocess.run([sys.executable, install_py, "--target", inst_target, "--skip-tests"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Simulate an older TG GEMINI.md then upgrade (2nd install)
+        with open(os.path.join(inst_target, "GEMINI.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Global Token-Preservation Rules\n# Old v1.3 Token Guard Rules\n")
+        subprocess.run([sys.executable, install_py, "--target", inst_target, "--skip-tests"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Uninstall -> must restore exact personal rules and custom statusLine
+        subprocess.run([sys.executable, install_py, "--target", inst_target, "--uninstall"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        restored_gem = open(os.path.join(inst_target, "GEMINI.md"), "r", encoding="utf-8").read().strip()
+        restored_settings = json.loads(open(os.path.join(inst_target, "antigravity-cli", "settings.json"), "r", encoding="utf-8").read())
+        check(
+            "P2-6: install -> upgrade -> uninstall restores exact pre-install GEMINI.md & custom statusLine",
+            restored_gem == "# My Personal Rules"
+            and restored_settings.get("statusLine") == custom_sl
+            and restored_settings.get("theme") == "dark"
+            and not os.path.exists(os.path.join(inst_target, "antigravity-cli", "settings.statusline.bak.orig.json")),
+            f"gem={restored_gem!r} sl={restored_settings.get('statusLine')}",
+        )
+
+    if os.name != "nt" and os.path.isfile(install_sh):
+        p_sh = subprocess.run(
+            ["/bin/bash", install_sh],
+            env={"PATH": ""},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        sh_err = p_sh.stderr.decode("utf-8", errors="replace")
+        check(
+            "P2-6: install.sh prints clear missing-Python error to stderr & exits 1 when PATH is empty",
+            p_sh.returncode == 1 and "Error: Python 3.10+ is required." in sh_err,
+            f"rc={p_sh.returncode} err={sh_err!r}",
+        )
+
+    # --- P2-7: Doctor checks, report day-windowing/attribution & compactor process cleanup ---
+    if os.path.isfile(install_py):
+        doc_target = os.path.join(tmp_dir, "p2_doc_target")
+        subprocess.run([sys.executable, install_py, "--target", doc_target, "--skip-tests"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        env_doc = dict(os.environ, GEMINI_HOME=doc_target)
+        p_d1 = subprocess.run([sys.executable, atg_py, "doctor", "--json"], env=env_doc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        d1 = json.loads(p_d1.stdout.decode("utf-8"))
+        # Break PreToolUse script path & remove settings.json
+        hk_p = os.path.join(doc_target, "config", "hooks.json")
+        hk_d = json.loads(open(hk_p, "r", encoding="utf-8").read())
+        hk_d["token-guard"]["PreToolUse"][0]["hooks"][0]["command"] = f'"{sys.executable}" /nonexistent/missing_guard.py'
+        with open(hk_p, "w", encoding="utf-8") as fh:
+            json.dump(hk_d, fh)
+        os.remove(os.path.join(doc_target, "antigravity-cli", "settings.json"))
+        p_d2 = subprocess.run([sys.executable, atg_py, "doctor", "--json"], env=env_doc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        d2 = json.loads(p_d2.stdout.decode("utf-8"))
+        sl_chk = next((c for c in d2["checks"] if "statusLine" in c["label"]), {})
+        import atg as atg_mod
+        win_toks = atg_mod._split_cmd_tokens(
+            '"C:\\Program Files\\Python310\\python.exe" "C:\\Users\\dev user\\.gemini\\bin\\token_guard.py"',
+            posix=False,
+        )
+        posix_toks = atg_mod._split_cmd_tokens(
+            "'/usr/bin/python3' '/tmp/dir $(id) space/bin/token_guard.py'",
+            posix=True,
+        )
+        check(
+            "P2-7: atg doctor separates passed/warnings/failures, flags broken PreToolUse & parses Windows/POSIX quoted commands",
+            d1["healthy"] is True
+            and d1["passed"] + d1["warnings"] + d1["failures"] == d1["total"]
+            and d1["passed"] == sum(1 for c in d1["checks"] if c["status"] == "PASS")
+            and d2["healthy"] is False
+            and d2["failures"] >= 1
+            and sl_chk.get("status") == "WARN"
+            and win_toks == ["C:\\Program Files\\Python310\\python.exe", "C:\\Users\\dev user\\.gemini\\bin\\token_guard.py"]
+            and posix_toks == ["/usr/bin/python3", "/tmp/dir $(id) space/bin/token_guard.py"],
+            f"d1=({d1['passed']},{d1['warnings']},{d1['failures']}) d2_healthy={d2['healthy']} sl={sl_chk} win_toks={win_toks}",
+        )
+
+    # token_report day-windowing & parallel tool attribution
+    g_rep = os.path.join(tmp_dir, "g_p2_rep")
+    rep_logs = os.path.join(g_rep, "antigravity", "brain", "conv-rep-1", ".system_generated", "logs")
+    os.makedirs(rep_logs, exist_ok=True)
+    day_today = now_dt.strftime("%Y-%m-%d")
+    day_old = (now_dt - timedelta(days=2)).strftime("%Y-%m-%d")
+    rep_lines = [
+        # Old day (outside --days 1 window) with giant tool dump
+        {"created_at": f"{day_old}T10:00:00Z", "input_tokens": 5000, "cache_read_tokens": 10000, "tool_calls": [{"id": "c0", "name": "old_giant_tool"}]},
+        {"created_at": f"{day_old}T10:00:01Z", "type": "GENERIC", "tool_call_id": "c0", "content": "X" * 150_000},
+        # Today: parallel tool_calls (read_file + grep_search), results arrive out-of-order by tool_call_id
+        {"created_at": f"{day_today}T10:00:00Z", "input_tokens": 5000, "cache_read_tokens": 10000, "tool_calls": [{"id": "c1", "name": "read_file"}, {"id": "c2", "name": "grep_search"}]},
+        {"created_at": f"{day_today}T10:00:01Z", "type": "GENERIC", "tool_call_id": "c1", "content": "R" * 4000},
+        {"created_at": f"{day_today}T10:00:02Z", "type": "GENERIC", "tool_call_id": "c2", "content": "G" * 1000},
+    ]
+    with open(os.path.join(rep_logs, "transcript_full.jsonl"), "w", encoding="utf-8") as fh:
+        for obj in rep_lines:
+            fh.write(json.dumps(obj) + "\n")
+    p_rep = subprocess.run(
+        [sys.executable, atg_py, "report", "1", "--by-tool", "--cost", "--json"],
+        env=dict(os.environ, GEMINI_HOME=g_rep),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    rep_j = json.loads(p_rep.stdout.decode("utf-8"))
+    tool_map = {t["tool"]: t["chars"] for t in rep_j.get("tools", [])}
+    check(
+        "P2-7: token_report --days 1 excludes old_giant_tool from tools/leaks & attributes parallel calls accurately",
+        "old_giant_tool" not in tool_map
+        and not any("old_giant_tool" in lk.get("detail", "") for lk in rep_j.get("leaks", []))
+        and tool_map.get("read_file") == 4000
+        and tool_map.get("grep_search") == 1000,
+        f"tools={tool_map} leaks={rep_j.get('leaks')}",
+    )
+
+    # idle_compact process-group timeout cleanup & SKIP log deduplication
+    if os.name != "nt":
+        g_ic = os.path.join(tmp_dir, "g_p2_ic")
+        os.makedirs(os.path.join(g_ic, "bin"), exist_ok=True)
+        pid_file = os.path.join(tmp_dir, "ic_grandchild.pid")
+        fake_agy = os.path.join(g_ic, "bin", "agy")
+        cid_ic = "11111111-2222-3333-4444-555555555555"
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                'if [ "$3" = "--dry-run" ]; then\n'
+                f'  echo "{cid_ic}  200k tokens"\n'
+                "  exit 0\n"
+                "fi\n"
+                f"sleep 30 &\n"
+                f"echo $! > '{pid_file}'\n"
+                "wait\n"
+            )
+        os.chmod(fake_agy, 0o755)
+        env_ic = dict(os.environ, GEMINI_HOME=g_ic)
+        ic_py = os.path.join(BIN_DIR, "idle_compact.py")
+        # Run 1: times out after 1s -> must kill grandchild & log TIMEOUT
+        subprocess.run([sys.executable, ic_py, "--timeout", "1", "--cooldown-hours", "24"], env=env_ic, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        gc_alive = False
+        if os.path.isfile(pid_file):
+            gc_pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
+            time.sleep(0.1)
+            try:
+                os.kill(gc_pid, 0)
+                gc_alive = True
+            except OSError:
+                gc_alive = False
+        # Run 2..6: in cooldown -> consecutive SKIP lines must be deduplicated so TIMEOUT stays visible
+        for _ in range(5):
+            subprocess.run([sys.executable, ic_py, "--timeout", "1", "--cooldown-hours", "24"], env=env_ic, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_ic_st = subprocess.run([sys.executable, ic_py, "--status", "--json"], env=env_ic, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ic_st = json.loads(p_ic_st.stdout.decode("utf-8"))
+        ic_logs = ic_st.get("recent_logs", [])
+        skip_cnt = sum(1 for ln in ic_logs if "SKIP:" in ln)
+        check(
+            "P2-7: idle_compact kills timed-out grandchild process group & deduplicates cooldown SKIP logs",
+            not gc_alive
+            and any("TIMEOUT" in ln for ln in ic_logs)
+            and skip_cnt == 1,
+            f"gc_alive={gc_alive} logs={ic_logs}",
+        )
+
+    # --- P2-8: Unified PreToolUse context refresh, adaptive caps on unbounded reads & CWD-scoped spin keys ---
+    g_p2_tg = os.path.join(tmp_dir, "g_p2_tg")
+    os.makedirs(os.path.join(g_p2_tg, "cache"), exist_ok=True)
+    os.makedirs(os.path.join(g_p2_tg, "logs_240"), exist_ok=True)
+    os.makedirs(os.path.join(g_p2_tg, "logs_420"), exist_ok=True)
+    f_240 = os.path.join(tmp_dir, "mod_240.py")
+    with open(f_240, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(f"x_{i} = {i}" for i in range(240)) + "\n")
+    tr_200_p2 = os.path.join(g_p2_tg, "logs_240", "transcript.jsonl")
+    with open(tr_200_p2, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"input_tokens": 5000, "cache_read_tokens": 195_000}) + "\n")
+    # Unbounded read of 240-line file at 200k with NO prior PreInvocation (last_ctx=0) -> refreshes & caps to 100L
+    tg_p2_state = os.path.join(g_p2_tg, "cache", "token_guard_state.json")
+    r_240, _, _ = run_hook(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "__p2_240__",
+            "transcriptPath": tr_200_p2,
+            "stepIdx": 1,
+            "toolCall": {"name": "read_file", "args": {"Path": f_240}},
+        },
+        env_extra={"GEMINI_HOME": g_p2_tg, "ATG_STATE": tg_p2_state, "TOKEN_GUARD_STATE": tg_p2_state, "ATG_INLINE_OUTLINE": "0"},
+    )
+    # 420-line Python file with 190k transcript and cached last_ctx=0 -> refreshes, serves inline outline, then caps 1..100 on retry
+    f_420 = os.path.join(tmp_dir, "mod_420.py")
+    blocks_420 = [f"def fn_{i}(v):\n" + "\n".join(f"    v += {j}" for j in range(18)) + "\n    return v\n" for i in range(20)]
+    with open(f_420, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(blocks_420))
+    tr_190_p2 = os.path.join(g_p2_tg, "logs_420", "transcript.jsonl")
+    with open(tr_190_p2, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"input_tokens": 4000, "cache_read_tokens": 186_000}) + "\n")
+    r_420_1, _, _ = run_hook(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "__p2_420__",
+            "transcriptPath": tr_190_p2,
+            "stepIdx": 1,
+            "toolCall": {"name": "read_file", "args": {"Path": f_420}},
+        },
+        env_extra={"GEMINI_HOME": g_p2_tg, "ATG_STATE": tg_p2_state, "TOKEN_GUARD_STATE": tg_p2_state},
+    )
+    r_420_2, _, _ = run_hook(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "__p2_420__",
+            "transcriptPath": tr_190_p2,
+            "stepIdx": 2,
+            "toolCall": {"name": "read_file", "args": {"Path": f_420}},
+        },
+        env_extra={"GEMINI_HOME": g_p2_tg, "ATG_STATE": tg_p2_state, "TOKEN_GUARD_STATE": tg_p2_state},
+    )
+    check(
+        "P2-8: PreToolUse refreshes missing last_ctx, enforces 100L adaptive cap on 240L file & serves inline outline",
+        r_240.get("overwrite") == {"StartLine": 1, "EndLine": 100}
+        and r_420_1.get("decision") == "deny"
+        and "Inline Outline" in r_420_1.get("reason", "")
+        and r_420_2.get("overwrite") == {"StartLine": 1, "EndLine": 100},
+        f"240={r_240} 420_1={r_420_1.get('decision')} 420_2={r_420_2}",
+    )
+
+    # CWD-scoped spin-loop keys
+    d_auth = os.path.join(tmp_dir, "mono", "auth")
+    d_bill = os.path.join(tmp_dir, "mono", "billing")
+    d_srch = os.path.join(tmp_dir, "mono", "search")
+    for d in (d_auth, d_bill, d_srch):
+        os.makedirs(d, exist_ok=True)
+    mono_res = [
+        run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "__p2_mono__",
+                "stepIdx": idx,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q", "Cwd": pkg_d}},
+            },
+            env_extra={"GEMINI_HOME": g_p2_tg, "ATG_AUTO_WRAP_COMMANDS": "0"},
+        )[0].get("decision")
+        for idx, pkg_d in enumerate((d_auth, d_bill, d_srch), 1)
+    ]
+    same_dir_res = [
+        run_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "__p2_same__",
+                "stepIdx": idx,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q", "Cwd": d_auth}},
+            },
+            env_extra={"GEMINI_HOME": g_p2_tg, "ATG_AUTO_WRAP_COMMANDS": "0"},
+        )[0].get("decision")
+        for idx in (1, 2, 3)
+    ]
+    check(
+        "P2-8: Spin-loop breaker allows identical command across distinct CWDs & still denies 3x in same CWD",
+        mono_res == ["allow", "allow", "allow"] and same_dir_res == ["allow", "allow", "deny"],
+        f"mono={mono_res} same={same_dir_res}",
+    )
+
+
 def main() -> int:
     tmp_dir = tempfile.mkdtemp(prefix="agy_l2_test_")
     try:
@@ -1989,6 +2564,7 @@ def main() -> int:
         test_outline_bounded_statusline(tmp_dir, big_rs, big_json)
         test_v140_features(tmp_dir)
         test_p1_security_reliability_ux(tmp_dir)
+        test_p2_bundled_improvements(tmp_dir)
         serena_bench = test_serena_live_and_benchmark()
         run_before_after_token_benchmark(big_rs, big_json, serena_bench)
     finally:

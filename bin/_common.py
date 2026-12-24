@@ -3,9 +3,75 @@
 import json
 import os
 import stat
+import tempfile
 import time
 
 SURFACE_DIRS = ("antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp")
+
+
+def is_safe_conv_id(conv_id: str) -> bool:
+    """Return True if conv_id is a single safe path segment without traversal or separators."""
+    if not isinstance(conv_id, str):
+        return False
+    cid = conv_id.strip()
+    if not cid or cid != conv_id or cid in (".", ".."):
+        return False
+    if any(ch in cid for ch in ("/", "\\", "\x00", ":")):
+        return False
+    return True
+
+
+def safe_brain_conv_dir(brain_dir: str, conv_id: str) -> str | None:
+    """Join brain_dir and conv_id safely, rejecting traversal or symlink escapes outside brain_dir."""
+    if not brain_dir or not is_safe_conv_id(conv_id):
+        return None
+    try:
+        brain_real = os.path.realpath(brain_dir)
+        cand_real = os.path.realpath(os.path.join(brain_real, conv_id))
+        norm_brain = os.path.normcase(brain_real)
+        norm_cand = os.path.normcase(cand_real)
+        if norm_cand == norm_brain:
+            return None
+        if os.path.commonpath([norm_brain, norm_cand]) != norm_brain:
+            return None
+        return cand_real
+    except (OSError, ValueError):
+        return None
+
+
+def spill_log_dir(create: bool = True) -> str:
+    """Return an isolated per-user spill log directory with 0o700 permissions on POSIX."""
+    base_tmp = tempfile.gettempdir()
+    if os.name == "nt":
+        log_dir = os.path.join(base_tmp, "agy_cmd_logs")
+        if create:
+            os.makedirs(log_dir, exist_ok=True)
+        return log_dir
+
+    uid = os.getuid()
+    log_dir = os.path.join(base_tmp, f"agy_cmd_logs_{uid}")
+    if not os.path.lexists(log_dir):
+        if not create:
+            return log_dir
+        try:
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            os.chmod(log_dir, 0o700)
+        except OSError:
+            return tempfile.mkdtemp(prefix=f"agy_cmd_logs_{uid}_")
+
+    try:
+        st = os.lstat(log_dir)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != uid:
+            if not create:
+                return ""
+            return tempfile.mkdtemp(prefix=f"agy_cmd_logs_{uid}_")
+        if create and stat.S_IMODE(st.st_mode) != 0o700:
+            os.chmod(log_dir, 0o700)
+        return log_dir
+    except OSError:
+        if not create:
+            return ""
+        return tempfile.mkdtemp(prefix=f"agy_cmd_logs_{uid}_")
 
 
 def gemini_root() -> str:

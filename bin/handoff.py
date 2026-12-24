@@ -25,7 +25,14 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from _common import SURFACE_DIRS, atomic_write_text, gemini_root
+from _common import (
+    SURFACE_DIRS,
+    atomic_write_text,
+    gemini_root,
+    is_safe_conv_id,
+    safe_brain_conv_dir,
+    spill_log_dir,
+)
 
 SPILL_HEADER_RE = re.compile(r"exit=(-?\d+)")
 
@@ -39,6 +46,8 @@ def _safe_mtime(path: str) -> float:
 
 def _find_latest_conversation(g_root: str, conv_id: str = "") -> tuple[str, str, str]:
     """Return (conv_id, surface, transcript_path) for the requested or most recent conversation."""
+    if conv_id and not is_safe_conv_id(conv_id):
+        return "", "", ""
     best: tuple[float, str, str, str] = (0.0, conv_id, "", "")
     for surf in SURFACE_DIRS:
         brain = os.path.join(g_root, surf, "brain")
@@ -51,7 +60,10 @@ def _find_latest_conversation(g_root: str, conv_id: str = "") -> tuple[str, str,
             except OSError:
                 continue
         for cid in cids:
-            log_dir = os.path.join(brain, cid, ".system_generated", "logs")
+            conv_dir = safe_brain_conv_dir(brain, cid)
+            if not conv_dir:
+                continue
+            log_dir = os.path.join(conv_dir, ".system_generated", "logs")
             if not os.path.isdir(log_dir):
                 continue
             candidates = [
@@ -245,8 +257,8 @@ def _collect_git_state(workspace: str) -> dict:
 
 
 def _find_recent_spill_log(max_age_secs: int = 7200) -> str:
-    log_dir = os.path.join(tempfile.gettempdir(), "agy_cmd_logs")
-    if not os.path.isdir(log_dir):
+    log_dir = spill_log_dir(create=False)
+    if not log_dir or not os.path.isdir(log_dir):
         return ""
     cutoff = time.time() - max_age_secs
     try:
