@@ -2350,22 +2350,33 @@ def test_p2_bundled_improvements(tmp_dir: str) -> None:
         # Break PreToolUse script path & remove settings.json
         hk_p = os.path.join(doc_target, "config", "hooks.json")
         hk_d = json.loads(open(hk_p, "r", encoding="utf-8").read())
-        hk_d["token-guard"]["PreToolUse"][0]["hooks"][0]["command"] = f"{sys.executable} /nonexistent/missing_guard.py"
+        hk_d["token-guard"]["PreToolUse"][0]["hooks"][0]["command"] = f'"{sys.executable}" /nonexistent/missing_guard.py'
         with open(hk_p, "w", encoding="utf-8") as fh:
             json.dump(hk_d, fh)
         os.remove(os.path.join(doc_target, "antigravity-cli", "settings.json"))
         p_d2 = subprocess.run([sys.executable, atg_py, "doctor", "--json"], env=env_doc, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         d2 = json.loads(p_d2.stdout.decode("utf-8"))
         sl_chk = next((c for c in d2["checks"] if "statusLine" in c["label"]), {})
+        import atg as atg_mod
+        win_toks = atg_mod._split_cmd_tokens(
+            '"C:\\Program Files\\Python310\\python.exe" "C:\\Users\\dev user\\.gemini\\bin\\token_guard.py"',
+            posix=False,
+        )
+        posix_toks = atg_mod._split_cmd_tokens(
+            "'/usr/bin/python3' '/tmp/dir $(id) space/bin/token_guard.py'",
+            posix=True,
+        )
         check(
-            "P2-7: atg doctor separates passed/warnings/failures, flags broken PreToolUse & missing statusLine",
+            "P2-7: atg doctor separates passed/warnings/failures, flags broken PreToolUse & parses Windows/POSIX quoted commands",
             d1["healthy"] is True
             and d1["passed"] + d1["warnings"] + d1["failures"] == d1["total"]
             and d1["passed"] == sum(1 for c in d1["checks"] if c["status"] == "PASS")
             and d2["healthy"] is False
             and d2["failures"] >= 1
-            and sl_chk.get("status") == "WARN",
-            f"d1=({d1['passed']},{d1['warnings']},{d1['failures']}) d2_healthy={d2['healthy']} sl={sl_chk}",
+            and sl_chk.get("status") == "WARN"
+            and win_toks == ["C:\\Program Files\\Python310\\python.exe", "C:\\Users\\dev user\\.gemini\\bin\\token_guard.py"]
+            and posix_toks == ["/usr/bin/python3", "/tmp/dir $(id) space/bin/token_guard.py"],
+            f"d1=({d1['passed']},{d1['warnings']},{d1['failures']}) d2_healthy={d2['healthy']} sl={sl_chk} win_toks={win_toks}",
         )
 
     # token_report day-windowing & parallel tool attribution

@@ -74,12 +74,13 @@ def _cmd_fast(argv: list[str]) -> int:
     return int(proc.returncode)
 
 
-def _split_cmd_tokens(cmd: str) -> list[str]:
+def _split_cmd_tokens(cmd: str, *, posix: bool | None = None) -> list[str]:
     cmd = cmd.strip()
     if not cmd:
         return []
+    use_posix = (os.name != "nt") if posix is None else posix
     try:
-        return shlex.split(cmd, posix=(os.name != "nt"))
+        toks = shlex.split(cmd, posix=use_posix)
     except ValueError:
         parts: list[str] = []
         if cmd.startswith('"'):
@@ -91,6 +92,12 @@ def _split_cmd_tokens(cmd: str) -> list[str]:
                     parts.extend(p.strip('"') for p in rest.split())
                 return parts
         return [p.strip('"').strip("'") for p in cmd.split()]
+    if not use_posix:
+        toks = [
+            t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t
+            for t in toks
+        ]
+    return toks
 
 
 def _extract_hook_commands(hooks_dict: dict) -> list[tuple[str, str]]:
