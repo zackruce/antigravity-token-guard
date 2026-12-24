@@ -3,6 +3,7 @@ mod checks;
 mod git_safe;
 mod mcp;
 mod outline;
+mod path_guard;
 mod search;
 mod snapshot;
 
@@ -83,7 +84,13 @@ fn extract_hook_cwd_from_stdin() -> Option<String> {
         return None;
     }
     let val: Value = serde_json::from_str(trimmed).ok()?;
-    for key in ["cwd", "workspacePath", "workspace_path", "projectRoot", "root"] {
+    for key in [
+        "cwd",
+        "workspacePath",
+        "workspace_path",
+        "projectRoot",
+        "root",
+    ] {
         if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
             if !s.trim().is_empty() {
                 return Some(s.to_string());

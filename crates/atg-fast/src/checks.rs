@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -11,9 +11,10 @@ use serde::Deserialize;
 use crate::budget::{
     allocate_water_fill, strip_ansi, truncate_head_tail, write_spill, DEFAULT_INLINE_BUDGET,
 };
+use crate::path_guard::resolve_confined_dir;
 
 const MAX_CALL_BUDGET_SECS: u64 = 150;
-const MAX_CAPTURE_BYTES_PER_CHECK: u64 = 2 * 1024 * 1024;
+const MAX_CAPTURE_BYTES_PER_CHECK: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +95,36 @@ pub fn collapse_spam(raw: &str) -> String {
     out
 }
 
+fn read_capped_and_drain<R: Read>(mut reader: R, cap: usize) -> String {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < cap {
+                    let remain = cap - captured.len();
+                    let take = n.min(remain);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if n > take {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        text.push_str("\n...[output truncated at 2 MiB capture limit; remaining bytes drained]\n");
+    }
+    text
+}
+
 fn kill_process_tree(child: &mut Child) {
     let pid = child.id();
     #[cfg(windows)]
@@ -107,8 +138,10 @@ fn kill_process_tree(child: &mut Child) {
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-P", &pid.to_string()])
+        // Child was spawned as leader of its own process group (pgid == pid),
+        // so killing `-pid` terminates the child and all descendant grandchildren.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -127,8 +160,10 @@ fn spawn_shell_command(cmd_str: &str, cwd: &Path) -> std::io::Result<Child> {
     };
     #[cfg(not(windows))]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
         c.arg("-c").arg(cmd_str);
+        c.process_group(0);
         c
     };
 
@@ -167,24 +202,22 @@ fn run_one_check(
         };
     }
 
-    let work_dir = match spec.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
-        Some(p) => base_cwd.join(p),
-        None => base_cwd.to_path_buf(),
-    };
-    if !work_dir.is_dir() {
-        if fail_fast {
-            failed_flag.store(true, Ordering::Release);
+    let work_dir = match resolve_confined_dir(base_cwd, spec.cwd.as_deref()) {
+        Ok(d) => d,
+        Err(e) => {
+            if fail_fast {
+                failed_flag.store(true, Ordering::Release);
+            }
+            return CheckResult {
+                label,
+                exit_code: 2,
+                duration_ms: 0,
+                skipped: false,
+                diagnostic: Some(e),
+                cleaned_output: String::new(),
+            };
         }
-        return CheckResult {
-            label,
-            exit_code: 2,
-            duration_ms: 0,
-            skipped: false,
-            diagnostic: Some(format!("cwd not found: {}", work_dir.display())),
-            cleaned_output: String::new(),
-        };
-    }
+    };
 
     let started = Instant::now();
     let mut child = match spawn_shell_command(&spec.cmd, &work_dir) {
@@ -204,25 +237,23 @@ fn run_one_check(
         }
     };
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
 
     let out_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = out_pipe {
-            let _ = r.take(MAX_CAPTURE_BYTES_PER_CHECK).read_to_end(&mut buf);
-        }
-        let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
+        let text = out_pipe
+            .map(|r| read_capped_and_drain(r, MAX_CAPTURE_BYTES_PER_CHECK))
+            .unwrap_or_default();
+        let _ = out_tx.send(text);
     });
     let err_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = err_pipe {
-            let _ = r.take(MAX_CAPTURE_BYTES_PER_CHECK).read_to_end(&mut buf);
-        }
-        let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
+        let text = err_pipe
+            .map(|r| read_capped_and_drain(r, MAX_CAPTURE_BYTES_PER_CHECK))
+            .unwrap_or_default();
+        let _ = err_tx.send(text);
     });
 
     let mut timed_out = false;
@@ -310,14 +341,7 @@ pub fn run_checks(base_cwd: &Path, req: ChecksRequest) -> Result<String, String>
     if req.commands.is_empty() || req.commands.len() > 12 {
         return Err("run_checks requires between 1 and 12 commands".into());
     }
-    let cwd = req
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| base_cwd.to_path_buf());
-    if !cwd.is_dir() {
-        return Err(format!("cwd does not exist or is not a directory: {}", cwd.display()));
-    }
+    let cwd = resolve_confined_dir(base_cwd, req.cwd.as_deref())?;
 
     let budget_secs = req
         .timeout_secs
@@ -333,7 +357,13 @@ pub fn run_checks(base_cwd: &Path, req: ChecksRequest) -> Result<String, String>
     let failed_flag = Arc::new(AtomicBool::new(false));
 
     let results: Vec<CheckResult> = if req.commands.len() == 1 {
-        vec![run_one_check(&cwd, &req.commands[0], deadline, fail_fast, &failed_flag)]
+        vec![run_one_check(
+            &cwd,
+            &req.commands[0],
+            deadline,
+            fail_fast,
+            &failed_flag,
+        )]
     } else {
         let cwd_ref = cwd.as_path();
         thread::scope(|s| {
@@ -398,7 +428,10 @@ pub fn run_checks(base_cwd: &Path, req: ChecksRequest) -> Result<String, String>
 
     if failed_indices.is_empty() {
         // All passed: keep concise summary + tiny tail if a single command produced short output
-        if results.len() == 1 && results[0].cleaned_output.len() <= 1_200 && !results[0].cleaned_output.is_empty() {
+        if results.len() == 1
+            && results[0].cleaned_output.len() <= 1_200
+            && !results[0].cleaned_output.is_empty()
+        {
             out.push_str("\n--- output ---\n");
             out.push_str(&results[0].cleaned_output);
         }
@@ -415,7 +448,7 @@ pub fn run_checks(base_cwd: &Path, req: ChecksRequest) -> Result<String, String>
         .collect();
     let allocs = allocate_water_fill(avail, &demands);
 
-    for (&idx, cap) in failed_indices.iter().zip(allocs.into_iter()) {
+    for (&idx, cap) in failed_indices.iter().zip(allocs) {
         let r = &results[idx];
         out.push_str(&format!("\n--- FAIL: {} ---\n", r.label));
         if r.cleaned_output.is_empty() {
@@ -513,8 +546,126 @@ mod tests {
         .unwrap();
         let elapsed = started.elapsed();
 
-        assert!(elapsed < Duration::from_secs(6), "hung on timeout: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "hung on timeout: {elapsed:?}"
+        );
         assert!(res.contains("[FAIL] slow-check"), "{res}");
         assert!(res.contains("TIMED_OUT"), "{res}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_output_past_2mib_without_sigpipe_failure() {
+        let cwd = std::env::temp_dir();
+        // Emit ~3 MiB to stdout and verify exit 0 (no SIGPIPE 141)
+        let res = run_checks(
+            &cwd,
+            ChecksRequest {
+                commands: vec![CheckCommandSpec {
+                    cmd: "dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'x'".into(),
+                    label: Some("noisy-pass".into()),
+                    cwd: None,
+                }],
+                fail_fast: Some(false),
+                timeout_secs: Some(15),
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(res.contains("[PASS] noisy-pass (exit 0,"), "{res}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchild_in_process_group() {
+        let base = std::env::temp_dir().join(format!("atg_fast_pgkill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("grandchild.pid");
+        let cmd = format!(
+            "sh -c 'sleep 30 & echo $! > \"{}\"; wait'",
+            pid_file.display()
+        );
+        let res = run_checks(
+            &base,
+            ChecksRequest {
+                commands: vec![CheckCommandSpec {
+                    cmd,
+                    label: Some("grandchild-timeout".into()),
+                    cwd: None,
+                }],
+                fail_fast: Some(false),
+                timeout_secs: Some(1),
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(res.contains("TIMED_OUT"), "{res}");
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            let gp = raw_pid.trim();
+            if !gp.is_empty() {
+                thread::sleep(Duration::from_millis(100));
+                let alive = Command::new("kill")
+                    .args(["-0", gp])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(!alive, "grandchild pid {gp} survived timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_check_cwd_escaping_workspace() {
+        let base = std::env::temp_dir().join(format!("atg_fast_chk_sec_{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let err = run_checks(
+            &ws,
+            ChecksRequest {
+                commands: vec![CheckCommandSpec {
+                    cmd: "echo hi".into(),
+                    label: None,
+                    cwd: None,
+                }],
+                fail_fast: None,
+                timeout_secs: Some(5),
+                max_bytes: None,
+                cwd: Some("../outside".into()),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("escapes workspace root"), "{err}");
+
+        let per_cmd = run_checks(
+            &ws,
+            ChecksRequest {
+                commands: vec![CheckCommandSpec {
+                    cmd: "echo hi".into(),
+                    label: Some("escape-cmd".into()),
+                    cwd: Some("../outside".into()),
+                }],
+                fail_fast: None,
+                timeout_secs: Some(5),
+                max_bytes: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+        assert!(per_cmd.contains("escapes workspace root"), "{per_cmd}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

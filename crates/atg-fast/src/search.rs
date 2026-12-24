@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::budget::{allocate_water_fill, truncate_utf8, write_spill, DEFAULT_INLINE_BUDGET};
 use crate::git_safe::run_git_readonly;
+use crate::path_guard::{resolve_confined_dir, resolve_confined_path};
 
 const NOISE_FILENAMES: &[&str] = &[
     "package-lock.json",
@@ -95,14 +96,18 @@ fn fuzzy_score(needle: &str, haystack: &str) -> Option<usize> {
     let n_lower = needle.to_ascii_lowercase();
     let h_lower = haystack.to_ascii_lowercase();
     if let Some(pos) = h_lower.find(&n_lower) {
-        return Some(1000usize.saturating_sub(pos).saturating_sub(h_lower.len() / 4));
+        return Some(
+            1000usize
+                .saturating_sub(pos)
+                .saturating_sub(h_lower.len() / 4),
+        );
     }
     let mut score = 0usize;
     let mut h_chars = h_lower.char_indices().peekable();
     let mut last_idx = 0usize;
     for nc in n_lower.chars() {
         let mut found = false;
-        while let Some((idx, hc)) = h_chars.next() {
+        for (idx, hc) in h_chars.by_ref() {
             if hc == nc {
                 if idx == last_idx + 1 {
                     score += 8;
@@ -148,16 +153,22 @@ fn execute_one_query(base_cwd: &Path, q: &SearchQuery) -> String {
     let mode = q.mode.as_deref().unwrap_or("text");
     let output_mode = q.output_mode.as_deref().unwrap_or("content");
     let limit = q.max_results.unwrap_or(50).clamp(1, 200);
-    let root = match q.path.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
-        Some(p) => base_cwd.join(p),
-        None => base_cwd.to_path_buf(),
-    };
-
     let header = format!("### [{}] {}\n", mode, q.query);
-    if !root.exists() {
-        return format!("{header}ERROR: path not found: {}\n", root.display());
-    }
+
+    let root = if mode == "git" {
+        match resolve_confined_dir(base_cwd, q.path.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return format!("{header}ERROR: {e}\n"),
+        }
+    } else {
+        match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => match resolve_confined_path(base_cwd, p) {
+                Ok(resolved) => resolved,
+                Err(e) => return format!("{header}ERROR: {e}\n"),
+            },
+            None => base_cwd.to_path_buf(),
+        }
+    };
 
     if mode == "git" {
         let args = split_simple_args(&q.query);
@@ -174,7 +185,11 @@ fn execute_one_query(base_cwd: &Path, q: &SearchQuery) -> String {
                     }
                 }
                 if res.exit_code != 0 && !res.stderr.is_empty() {
-                    out.push_str(&format!("stderr (exit {}): {}\n", res.exit_code, res.stderr.trim()));
+                    out.push_str(&format!(
+                        "stderr (exit {}): {}\n",
+                        res.exit_code,
+                        res.stderr.trim()
+                    ));
                 }
                 if out.len() == format!("### [{}] {}\n", mode, q.query).len() {
                     out.push_str("(no output)\n");
@@ -191,6 +206,7 @@ fn execute_one_query(base_cwd: &Path, q: &SearchQuery) -> String {
     };
 
     let walker = WalkBuilder::new(&root)
+        .follow_links(false)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
@@ -355,7 +371,10 @@ fn execute_one_query(base_cwd: &Path, q: &SearchQuery) -> String {
     }
 
     match output_mode {
-        "count" => format!("{header}matches: {total_matches} across {} files\n", matched_files.len()),
+        "count" => format!(
+            "{header}matches: {total_matches} across {} files\n",
+            matched_files.len()
+        ),
         "files_with_matches" => {
             if matched_files.is_empty() {
                 format!("{header}(no matches)\n")
@@ -381,14 +400,7 @@ pub fn run_batch_search(base_cwd: &Path, req: SearchRequest) -> Result<String, S
     if req.queries.is_empty() || req.queries.len() > 12 {
         return Err("batch_search requires between 1 and 12 queries".into());
     }
-    let cwd = req
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| base_cwd.to_path_buf());
-    if !cwd.is_dir() {
-        return Err(format!("cwd does not exist or is not a directory: {}", cwd.display()));
-    }
+    let cwd = resolve_confined_dir(base_cwd, req.cwd.as_deref())?;
 
     let max_bytes = req
         .max_bytes
@@ -406,7 +418,10 @@ pub fn run_batch_search(base_cwd: &Path, req: SearchRequest) -> Result<String, S
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| "ERROR: search worker panicked\n".into()))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| "ERROR: search worker panicked\n".into())
+                })
                 .collect()
         })
     };
@@ -417,7 +432,10 @@ pub fn run_batch_search(base_cwd: &Path, req: SearchRequest) -> Result<String, S
     }
 
     let spill_note = match write_spill("search", &joined) {
-        Ok(p) => format!("\n[truncated to {max_bytes}B; full search: {}]", p.display()),
+        Ok(p) => format!(
+            "\n[truncated to {max_bytes}B; full search: {}]",
+            p.display()
+        ),
         Err(_) => format!("\n[truncated to {max_bytes}B]"),
     };
 
@@ -426,7 +444,7 @@ pub fn run_batch_search(base_cwd: &Path, req: SearchRequest) -> Result<String, S
     let allocs = allocate_water_fill(avail, &demands);
 
     let mut out = String::with_capacity(max_bytes);
-    for (sec, cap) in sections.iter().zip(allocs.into_iter()) {
+    for (sec, cap) in sections.iter().zip(allocs) {
         if sec.len() <= cap {
             out.push_str(sec);
         } else {
@@ -448,8 +466,16 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("atg_fast_search_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
-        fs::write(tmp.join("src/engine.rs"), "pub fn compute_hash() -> u64 { 42 }\n").unwrap();
-        fs::write(tmp.join("package-lock.json"), "compute_hash should be skipped\n").unwrap();
+        fs::write(
+            tmp.join("src/engine.rs"),
+            "pub fn compute_hash() -> u64 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("package-lock.json"),
+            "compute_hash should be skipped\n",
+        )
+        .unwrap();
 
         let res = run_batch_search(
             &tmp,
@@ -481,7 +507,60 @@ mod tests {
         .unwrap();
 
         assert!(res.contains("src/engine.rs:1:"), "{res}");
-        assert!(!res.contains("package-lock.json"), "noise file leaked: {res}");
+        assert!(
+            !res.contains("package-lock.json"),
+            "noise file leaked: {res}"
+        );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_search_paths_escaping_workspace_and_preserves_relative_cwd() {
+        let base = std::env::temp_dir().join(format!("atg_fast_search_sec_{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(ws.join("sub/ok.txt"), "needle_inside\n").unwrap();
+        fs::write(
+            outside.join("secret.txt"),
+            "needle_outside_secret_payload\n",
+        )
+        .unwrap();
+
+        let res = run_batch_search(
+            &ws,
+            SearchRequest {
+                queries: vec![
+                    SearchQuery {
+                        query: "needle_inside".into(),
+                        mode: Some("text".into()),
+                        path: None,
+                        glob: None,
+                        output_mode: None,
+                        case_insensitive: None,
+                        max_results: None,
+                    },
+                    SearchQuery {
+                        query: "needle_outside".into(),
+                        mode: Some("text".into()),
+                        path: Some("../../outside".into()),
+                        glob: None,
+                        output_mode: None,
+                        case_insensitive: None,
+                        max_results: None,
+                    },
+                ],
+                max_bytes: None,
+                cwd: Some("sub".into()),
+            },
+        )
+        .unwrap();
+        assert!(res.contains("needle_inside"), "{res}");
+        assert!(res.contains("escapes workspace root"), "{res}");
+        assert!(!res.contains("needle_outside_secret_payload"), "{res}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

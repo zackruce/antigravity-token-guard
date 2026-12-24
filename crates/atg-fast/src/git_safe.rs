@@ -15,34 +15,28 @@ const ALLOWED_SUBCOMMANDS: &[&str] = &[
     "tag",
 ];
 
-const BLOCKED_FLAG_PREFIXES: &[&str] = &[
+const BLOCKED_LONG_FLAGS: &[&str] = &[
     "--exec",
     "--upload-pack",
     "--receive-pack",
     "--ext-diff",
     "--textconv",
     "--output",
-    "-o",
+    "--no-index",
     "--config",
     "--git-dir",
     "--work-tree",
     "--paginate",
-    "-p",
     "--delete",
-    "-D",
-    "-d",
-    "-f",
     "--force",
-    "-m",
-    "-M",
     "--move",
-    "-c",
-    "-C",
     "--copy",
     "--set-upstream-to",
     "--unset-upstream",
     "--edit-description",
 ];
+
+const BLOCKED_SHORT_FLAGS: &[&str] = &["-o", "-p", "-D", "-d", "-f", "-m", "-M", "-c", "-C"];
 
 #[derive(Debug)]
 pub struct GitOutput {
@@ -57,6 +51,11 @@ pub fn validate_read_only_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("empty git arguments".into());
     }
+    for arg in args {
+        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+            return Err("invalid control character in git argument".into());
+        }
+    }
     let sub = args[0].as_str();
     if !ALLOWED_SUBCOMMANDS.contains(&sub) {
         return Err(format!(
@@ -69,26 +68,29 @@ pub fn validate_read_only_args(args: &[String]) -> Result<(), String> {
         if arg == "--" {
             break;
         }
-        // Special-case safe -p / --patch only for `log` / `show` / `diff`, and disallow -d/-D/-f/-m/-u on `branch`/`tag`
+        // Special-case safe -p / --patch only for `log` / `show` / `diff`, and disallow -u on `branch`/`tag`
         if (arg == "-p" || arg == "--patch") && matches!(sub, "log" | "show" | "diff") {
             continue;
         }
-        if matches!(sub, "branch" | "tag") && (arg == "-u" || arg.starts_with("-u")) {
+        if matches!(sub, "branch" | "tag") && arg.starts_with("-u") {
             return Err(format!("blocked mutating flag '{arg}' on git {sub}"));
         }
-        if (arg == "-f" || arg == "--force") && sub == "status" {
-            return Err("blocked flag on git status".into());
-        }
-        for blocked in BLOCKED_FLAG_PREFIXES {
-            if arg == blocked || (blocked.starts_with("--") && arg.starts_with(&format!("{blocked}="))) {
-                return Err(format!("blocked git flag '{arg}' in read-only sandbox"));
+        if arg.starts_with("--") {
+            let flag_name = arg.split_once('=').map(|(k, _)| k).unwrap_or(arg);
+            for blocked in BLOCKED_LONG_FLAGS {
+                if flag_name == *blocked
+                    || flag_name.starts_with(blocked)
+                    || (flag_name.len() >= 3 && blocked.starts_with(flag_name))
+                {
+                    return Err(format!("blocked git flag '{arg}' in read-only sandbox"));
+                }
             }
-        }
-        if arg.starts_with("-c") && arg.len() > 2 {
-            return Err(format!("blocked inline git config flag '{arg}'"));
-        }
-        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
-            return Err("invalid control character in git argument".into());
+        } else if arg.starts_with('-') {
+            for blocked in BLOCKED_SHORT_FLAGS {
+                if arg.starts_with(blocked) {
+                    return Err(format!("blocked git flag '{arg}' in read-only sandbox"));
+                }
+            }
         }
     }
 
@@ -104,16 +106,22 @@ pub fn validate_read_only_args(args: &[String]) -> Result<(), String> {
             }
         }
         if !saw_list_only
-            && !args
-                .iter()
-                .any(|a| a == "--list" || a == "-l" || a == "--contains" || a == "--merged" || a == "--no-merged")
+            && !args.iter().any(|a| {
+                a == "--list"
+                    || a == "-l"
+                    || a == "--contains"
+                    || a == "--merged"
+                    || a == "--no-merged"
+            })
         {
             return Err("git branch requires read-only listing flags (no branch creation)".into());
         }
     }
     if sub == "tag" {
         let has_positional = args[1..].iter().any(|a| !a.starts_with('-'));
-        let has_list = args[1..].iter().any(|a| a == "-l" || a == "--list" || a == "--contains");
+        let has_list = args[1..]
+            .iter()
+            .any(|a| a == "-l" || a == "--list" || a == "--contains");
         if has_positional && !has_list {
             return Err("git tag is restricted to read-only listing (-l/--list)".into());
         }
@@ -123,7 +131,11 @@ pub fn validate_read_only_args(args: &[String]) -> Result<(), String> {
 }
 
 /// Run a hardened, read-only git command with fsmonitor disabled, no terminal prompts, and a hard timeout.
-pub fn run_git_readonly(cwd: &Path, args: &[String], timeout: Duration) -> Result<GitOutput, String> {
+pub fn run_git_readonly(
+    cwd: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<GitOutput, String> {
     validate_read_only_args(args)?;
 
     let mut cmd = Command::new("git");
@@ -139,7 +151,19 @@ pub fn run_git_readonly(cwd: &Path, args: &[String], timeout: Duration) -> Resul
         .arg("gc.auto=0")
         .arg("-c")
         .arg("diff.external=")
-        .args(args)
+        .arg("-c")
+        .arg("core.sshCommand=false")
+        .arg("-c")
+        .arg("core.askPass=false")
+        .arg("-c")
+        .arg("credential.helper=")
+        .arg(&args[0]);
+
+    if matches!(args[0].as_str(), "diff" | "show" | "log") {
+        cmd.arg("--no-ext-diff").arg("--no-textconv");
+    }
+
+    cmd.args(&args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -188,7 +212,9 @@ pub fn run_git_readonly(cwd: &Path, args: &[String], timeout: Duration) -> Resul
 
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
-    let exit_code = status.and_then(|s| s.code()).unwrap_or(if timed_out { 124 } else { 1 });
+    let exit_code = status
+        .and_then(|s| s.code())
+        .unwrap_or(if timed_out { 124 } else { 1 });
 
     Ok(GitOutput {
         stdout,
@@ -206,13 +232,60 @@ mod tests {
     fn blocks_mutating_and_rce_git_args() {
         assert!(validate_read_only_args(&["push".into()]).is_err());
         assert!(validate_read_only_args(&["diff".into(), "--ext-diff".into()]).is_err());
-        assert!(validate_read_only_args(&["log".into(), "-c".into(), "core.pager=sh".into()]).is_err());
+        assert!(
+            validate_read_only_args(&["log".into(), "-c".into(), "core.pager=sh".into()]).is_err()
+        );
         assert!(validate_read_only_args(&["branch".into(), "new-branch".into()]).is_err());
         assert!(validate_read_only_args(&["branch".into(), "-D".into(), "main".into()]).is_err());
-        assert!(validate_read_only_args(&["branch".into(), "-u".into(), "origin/main".into()]).is_err());
-        assert!(validate_read_only_args(&["tag".into(), "-u".into(), "KEYID".into(), "v1".into()]).is_err());
+        assert!(
+            validate_read_only_args(&["branch".into(), "-u".into(), "origin/main".into()]).is_err()
+        );
+        assert!(
+            validate_read_only_args(&["tag".into(), "-u".into(), "KEYID".into(), "v1".into()])
+                .is_err()
+        );
         assert!(validate_read_only_args(&["status".into(), "-u".into()]).is_ok());
-        assert!(validate_read_only_args(&["status".into(), "--short".into(), "--branch".into()]).is_ok());
-        assert!(validate_read_only_args(&["log".into(), "-n".into(), "5".into(), "--oneline".into()]).is_ok());
+        assert!(
+            validate_read_only_args(&["status".into(), "--short".into(), "--branch".into()])
+                .is_ok()
+        );
+        assert!(validate_read_only_args(&[
+            "log".into(),
+            "-n".into(),
+            "5".into(),
+            "--oneline".into()
+        ])
+        .is_ok());
+        assert!(validate_read_only_args(&["log".into(), "--format=%H".into()]).is_ok());
+        assert!(validate_read_only_args(&["diff".into(), "-p".into(), "--stat".into()]).is_ok());
+
+        // Attached short flags
+        assert!(validate_read_only_args(&["diff".into(), "-o/tmp/pwn".into()]).is_err());
+        assert!(validate_read_only_args(&["branch".into(), "-Dmain".into()]).is_err());
+        assert!(validate_read_only_args(&["branch".into(), "-dfoo".into()]).is_err());
+        assert!(validate_read_only_args(&["branch".into(), "-fmain".into()]).is_err());
+        assert!(validate_read_only_args(&["branch".into(), "-mold".into()]).is_err());
+        assert!(validate_read_only_args(&["branch".into(), "-Mold".into()]).is_err());
+        assert!(validate_read_only_args(&["log".into(), "-C/etc".into()]).is_err());
+        assert!(validate_read_only_args(&["log".into(), "-ccore.pager=sh".into()]).is_err());
+
+        // --no-index and abbreviated long flags
+        assert!(validate_read_only_args(&[
+            "diff".into(),
+            "--no-index".into(),
+            "/etc/passwd".into(),
+            "/dev/null".into()
+        ])
+        .is_err());
+        assert!(validate_read_only_args(&["diff".into(), "--no-ind".into()]).is_err());
+        assert!(validate_read_only_args(&["diff".into(), "--out=/tmp/pwn".into()]).is_err());
+        assert!(validate_read_only_args(&["diff".into(), "--out=".into()]).is_err());
+        assert!(validate_read_only_args(&["diff".into(), "--ext".into()]).is_err());
+        assert!(validate_read_only_args(&["diff".into(), "--text".into()]).is_err());
+        assert!(
+            validate_read_only_args(&["branch".into(), "--del".into(), "main".into()]).is_err()
+        );
+        assert!(validate_read_only_args(&["branch".into(), "--for".into()]).is_err());
+        assert!(validate_read_only_args(&["log".into(), "--exec-path=/tmp".into()]).is_err());
     }
 }
