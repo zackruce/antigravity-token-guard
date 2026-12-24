@@ -6,8 +6,41 @@ Pass `--compact` for an ultra-short HUD format.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import sys
+
+
+def _load_conv_state_for_hud(data: dict) -> dict:
+    conv_id = str(
+        data.get("conversation_id")
+        or data.get("conversationId")
+        or data.get("session_id")
+        or ""
+    ).strip()
+    if not conv_id:
+        return {}
+    raw_home = (os.environ.get("GEMINI_HOME") or "").strip() or os.path.join(
+        os.path.expanduser("~"), ".gemini"
+    )
+    g_root = os.path.abspath(os.path.expanduser(raw_home))
+    state_path = (
+        os.environ.get("ATG_STATE")
+        or os.environ.get("TOKEN_GUARD_STATE")
+        or os.path.join(g_root, "cache", "token_guard_state.json")
+    )
+    cache_dir = os.path.dirname(os.path.abspath(state_path))
+    digest = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+    conv_file = os.path.join(cache_dir, f"conv_{digest}.json")
+    if not os.path.isfile(conv_file):
+        return {}
+    try:
+        with open(conv_file, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
 
 
 def _safe_int(val, default: int = 0) -> int:
@@ -93,6 +126,25 @@ def format_statusline(data: dict, compact: bool = False) -> str:
         elif idle_s >= 240:
             rem = max(1, int(300 - idle_s))
             parts.append(f"[ttl:{rem}s]" if compact else f"[cache:expiring {rem}s]")
+
+    conv_state: dict | None = None
+    raw_collapse = data.get("consecutive_cold_misses")
+    raw_runway = data.get("est_turns_remaining")
+    if raw_collapse is None or raw_runway is None:
+        conv_state = _load_conv_state_for_hud(data)
+        if raw_collapse is None:
+            raw_collapse = conv_state.get("consecutive_cold_misses")
+        if raw_runway is None:
+            raw_runway = conv_state.get("est_turns_remaining")
+
+    collapse_streak = _safe_int(raw_collapse, 0)
+    if collapse_streak >= 2:
+        parts.append(f"[collapse:{collapse_streak}x]")
+
+    if raw_runway is not None and not isinstance(raw_runway, bool):
+        est_turns = _safe_int(raw_runway, -1)
+        if 0 <= est_turns <= 5:
+            parts.append(f"~{est_turns}t")
 
     cost_obj = data.get("cost")
     cost_usd: float | None = None

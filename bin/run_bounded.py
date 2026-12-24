@@ -21,9 +21,14 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from _common import spill_log_dir
 
 MAX_VERBATIM_CHARS = 12_000
 HEAD_LINES = 40
@@ -356,11 +361,25 @@ def main() -> int:
 
     def _open_spill() -> None:
         nonlocal spilled, spill_fh, log_path
-        log_dir = os.path.join(tempfile.gettempdir(), "agy_cmd_logs")
-        os.makedirs(log_dir, exist_ok=True)
+        log_dir = spill_log_dir(create=True)
         _prune_old_logs(log_dir)
-        log_path = os.path.join(log_dir, f"cmd_{time.time_ns()}_{os.getpid()}.log")
-        spill_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+        for attempt in range(8):
+            cand = os.path.join(log_dir, f"cmd_{time.time_ns()}_{os.getpid()}_{attempt}.log")
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                fd = os.open(cand, flags, 0o600)
+                if os.name != "nt":
+                    try:
+                        os.chmod(cand, 0o600)
+                    except OSError:
+                        pass
+                log_path = cand
+                spill_fh = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("Unable to allocate unique spill log file")
         if raw_chunks:
             spill_fh.writelines(raw_chunks)
             raw_chunks.clear()

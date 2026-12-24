@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -154,7 +155,26 @@ def _find_agy_binary() -> str | None:
     return None
 
 
-def _append_log(msg: str) -> None:
+def _last_log_message() -> str:
+    if not os.path.isfile(LOG_PATH):
+        return ""
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            last = ""
+            for ln in fh:
+                s = ln.strip()
+                if s:
+                    last = s
+        if "] " in last:
+            return last.split("] ", 1)[1]
+        return last
+    except OSError:
+        return ""
+
+
+def _append_log(msg: str, dedup_consecutive: bool = False) -> None:
+    if dedup_consecutive and _last_log_message() == msg:
+        return
     os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
     try:
         if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
@@ -257,18 +277,61 @@ def _recent_log_lines(limit: int = 5) -> list[str]:
         return []
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    except OSError:
+        pass
+
+
 def _run_agy(cmd: list[str], timeout_s: int) -> subprocess.CompletedProcess:
     kwargs: dict = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
-        "timeout": max(1, timeout_s),
     }
     if os.name == "nt":
         kwargs["creationflags"] = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
-    return subprocess.run(cmd, **kwargs)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=max(1, timeout_s))
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=None)
 
 
 def main() -> int:
@@ -380,7 +443,7 @@ def main() -> int:
             return probe.returncode
 
         if not eligible_ids:
-            _append_log(f"SKIP: {len(skipped_cd)} matched conversation(s) in cooldown")
+            _append_log(f"SKIP: {len(skipped_cd)} matched conversation(s) in cooldown", dedup_consecutive=True)
             return 0
 
         overall_rc = 0
